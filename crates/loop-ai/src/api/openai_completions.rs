@@ -1012,6 +1012,7 @@ fn convert_message(
         }
         Message::Assistant(a) => {
             let mut text_parts = String::new();
+            let mut reasoning_parts: Vec<&str> = Vec::new();
             let mut tool_calls = Vec::new();
             for block in &a.content {
                 match block {
@@ -1020,8 +1021,11 @@ fn convert_message(
                         if compat.requires_thinking_as_text {
                             text_parts
                                 .push_str(&format!("<thinking>\n{}\n</thinking>\n", t.thinking));
+                        } else if t.redacted != Some(true) && !t.thinking.trim().is_empty() {
+                            // Reasoning models expect their earlier reasoning back as
+                            // `reasoning_content`; without it they stop reasoning.
+                            reasoning_parts.push(&t.thinking);
                         }
-                        // else: omit thinking on replay unless same-model signatures retained upstream
                     }
                     AssistantContent::ToolCall(tc) => {
                         tool_calls.push(json!({
@@ -1039,6 +1043,9 @@ fn convert_message(
                 "role": "assistant",
                 "content": if text_parts.is_empty() { Value::Null } else { json!(text_parts) },
             });
+            if !reasoning_parts.is_empty() {
+                out["reasoning_content"] = json!(reasoning_parts.join("\n"));
+            }
             if !tool_calls.is_empty() {
                 out["tool_calls"] = Value::Array(tool_calls);
             }
@@ -1184,5 +1191,120 @@ mod poison_tests {
         assert!(reasoning_rejected(&model));
         clear_reasoning_rejection(&model);
         assert!(!reasoning_rejected(&model));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_replay_tests {
+    use super::*;
+    use crate::providers::soket_seed_models;
+    use crate::types::{AssistantMessage, OpenAICompletionsCompat};
+
+    fn thinking(text: &str) -> AssistantContent {
+        AssistantContent::Thinking(ThinkingContent {
+            thinking: text.into(),
+            thinking_signature: None,
+            redacted: None,
+        })
+    }
+
+    fn text(text: &str) -> AssistantContent {
+        AssistantContent::Text(TextContent {
+            text: text.into(),
+            text_signature: None,
+        })
+    }
+
+    fn tool_call(id: &str) -> AssistantContent {
+        AssistantContent::ToolCall(ToolCall {
+            id: id.into(),
+            name: "read".into(),
+            arguments: json!({"path": "a.rs"}),
+            thought_signature: None,
+        })
+    }
+
+    fn assistant(content: Vec<AssistantContent>) -> Message {
+        let mut message = AssistantMessage::pending(&soket_seed_models()[0]);
+        message.content = content;
+        message.stop_reason = StopReason::ToolUse;
+        Message::Assistant(message)
+    }
+
+    fn convert(message: &Message, compat: &ResolvedOpenAICompletionsCompat) -> Value {
+        convert_message(message, compat)
+            .expect("message converts")
+            .expect("message is kept")
+    }
+
+    #[test]
+    fn replays_thinking_with_text_as_reasoning_content() {
+        let compat = resolve_compat("https://api.soket.ai/v1", None);
+        let out = convert(
+            &assistant(vec![thinking("plan the fix"), text("reading the file")]),
+            &compat,
+        );
+        assert_eq!(out["reasoning_content"], json!("plan the fix"));
+        assert_eq!(out["content"], json!("reading the file"));
+    }
+
+    #[test]
+    fn replays_thinking_on_tool_call_turns_without_text() {
+        let compat = resolve_compat("https://api.soket.ai/v1", None);
+        let out = convert(
+            &assistant(vec![thinking("need to read a.rs"), tool_call("call_1")]),
+            &compat,
+        );
+        assert_eq!(out["reasoning_content"], json!("need to read a.rs"));
+        assert_eq!(out["content"], Value::Null);
+        assert_eq!(out["tool_calls"][0]["id"], json!("call_1"));
+    }
+
+    #[test]
+    fn joins_multiple_thinking_blocks() {
+        let compat = resolve_compat("https://api.soket.ai/v1", None);
+        let out = convert(
+            &assistant(vec![thinking("first"), text("mid"), thinking("second")]),
+            &compat,
+        );
+        assert_eq!(out["reasoning_content"], json!("first\nsecond"));
+        assert_eq!(out["content"], json!("mid"));
+    }
+
+    #[test]
+    fn skips_empty_and_redacted_thinking() {
+        let compat = resolve_compat("https://api.soket.ai/v1", None);
+        let redacted = AssistantContent::Thinking(ThinkingContent {
+            thinking: "hidden".into(),
+            thinking_signature: None,
+            redacted: Some(true),
+        });
+        let out = convert(
+            &assistant(vec![thinking("  \n"), redacted, text("done")]),
+            &compat,
+        );
+        assert!(out.get("reasoning_content").is_none());
+        assert_eq!(out["content"], json!("done"));
+    }
+
+    #[test]
+    fn thinking_as_text_keeps_thinking_in_content() {
+        let compat = resolve_compat(
+            "https://api.soket.ai/v1",
+            Some(&OpenAICompletionsCompat {
+                requires_thinking_as_text: Some(true),
+                ..Default::default()
+            }),
+        );
+        let out = convert(&assistant(vec![thinking("plan"), text("done")]), &compat);
+        assert!(out.get("reasoning_content").is_none());
+        assert_eq!(out["content"], json!("<thinking>\nplan\n</thinking>\ndone"));
+    }
+
+    #[test]
+    fn turns_without_thinking_are_unchanged() {
+        let compat = resolve_compat("https://api.soket.ai/v1", None);
+        let out = convert(&assistant(vec![text("done")]), &compat);
+        assert_eq!(out, json!({"role": "assistant", "content": "done"}));
     }
 }
