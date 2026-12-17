@@ -14,9 +14,12 @@ members = [
     "crates/ops/loop-update",
     "crates/core/loop-protocol",
     "crates/core/loop-wire",
+    "crates/core/loop-store",
+    "crates/core/loop-store-testkit",
+    "crates/core/loop-workspace",
+    "crates/core/loop-workspace-testkit",
     "crates/extend/loop-acp",
     "crates/extend/loop-dashboard",
-    "crates/loop-desktop"
 ]
 
 default-members = [
@@ -33,12 +36,16 @@ default-members = [
     "crates/ops/loop-update",
     "crates/core/loop-protocol",
     "crates/core/loop-wire",
+    "crates/core/loop-store",
+    "crates/core/loop-store-testkit",
+    "crates/core/loop-workspace",
+    "crates/core/loop-workspace-testkit",
     "crates/extend/loop-acp",
     "crates/extend/loop-dashboard",
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.2"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/soketlabs/loop"
@@ -57,6 +64,8 @@ loop-test-support = { path = "crates/loop-test-support" }
 loop-update = { path = "crates/ops/loop-update" }
 loop-protocol = { path = "crates/core/loop-protocol" }
 loop-wire = { path = "crates/core/loop-wire" }
+loop-store = { path = "crates/core/loop-store" }
+loop-workspace = { path = "crates/core/loop-workspace" }
 loop-acp = { path = "crates/extend/loop-acp" }
 loop-dashboard = { path = "crates/extend/loop-dashboard" }
 agent-client-protocol-schema = { version = "1.11", default-features = false }
@@ -65,8 +74,8 @@ semver = "1"
 self-replace = "1.5"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
-zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 percent-encoding = "2"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -106,6 +115,11 @@ opentelemetry_sdk = { version = "0.33", default-features = false, features = ["t
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["trace", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 pulldown-cmark = "0.12"
+quick-xml = "0.42"
+calamine = { version = "0.38", features = ["dates"] }
+rust_xlsxwriter = "0.102"
+pdf-extract = "0.12"
+encoding_rs = "0.8"
 termimad = "0.35"
 ansi-to-tui = { version = "8", default-features = false }
 syntect = { version = "5", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy", "dump-load"] }
@@ -120,16 +134,14 @@ rmcp = { git = "https://github.com/modelcontextprotocol/rust-sdk", rev = "3a2ebb
 axum = "0.8"
 tower = "0.5"
 
-# GPUI desktop. Pin gpui-kit: the repo was renamed from gpui-component, and
-# main dropped gpui-component-assets. Leave zed unpinned so it unifies with
-# gpui-kit's zed git dep; after version bumps run `cargo update -w` (not
-# `cargo generate-lockfile`) so HEAD git deps are not re-resolved.
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", features = ["x11", "wayland"] }
-gpui-component = { git = "https://github.com/longbridge/gpui-kit", rev = "77a6e32a6e19074a8d257783c273271c9ed15f6a", package = "gpui-component" }
-gpui-component-assets = { git = "https://github.com/longbridge/gpui-kit", rev = "77a6e32a6e19074a8d257783c273271c9ed15f6a", package = "gpui-component-assets" }
-async-channel = "2"
-portable-pty = "0.9"
+[workspace.lints.clippy]
+wildcard_imports = "warn"
+enum_glob_use = "warn"
+ptr_arg = "warn"
+borrowed_box = "warn"
+should_implement_trait = "warn"
+derivable_impls = "warn"
+len_without_is_empty = "warn"
 
 [profile.release]
 lto = true

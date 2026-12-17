@@ -58,7 +58,7 @@ impl WireFixture for Completions {
         Caps {
             reasoning_signatures: false,
             cache_writes: false,
-            stream_errors: false,
+            stream_errors: true,
             reasoning_tokens: true,
         }
     }
@@ -141,6 +141,14 @@ impl WireFixture for Completions {
         )
     }
 
+    fn stream_error(&self) -> Option<String> {
+        let error = json!({
+            "error": {"code": 502, "message": "mock provider failure"},
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "error"}],
+        });
+        Some(text_chunks(&["Hel"]) + &harness::sse(None, &error) + DONE)
+    }
+
     fn http_error(&self, failure: HttpFailure) -> (u16, String) {
         let error = |status: u16, kind: &str, message: &str| {
             (
@@ -218,6 +226,42 @@ fn messages(body: &Value) -> impl Iterator<Item = &Value> {
 }
 
 crate::conformance_suite!(Completions);
+
+#[tokio::test]
+async fn mid_stream_errors_keep_partial_text() {
+    let cases = [
+        (
+            Completions.stream_error().unwrap(),
+            Some("error"),
+            "HTTP 502 Bad Gateway: mock provider failure",
+        ),
+        (
+            text_chunks(&["Hel"]) + &chunk(json!({}), Some("error")) + DONE,
+            Some("error"),
+            "model stream error: the response failed",
+        ),
+        (
+            text_chunks(&["Hel"])
+                + &harness::sse(None, &json!({"error": {"message": "upstream failed"}}))
+                + DONE,
+            None,
+            "model stream error: upstream failed",
+        ),
+    ];
+    for (body, raw_stop_reason, message) in cases {
+        let rig = harness::Rig::sse(&Completions, body);
+        let run = rig
+            .run(
+                &loop_ai::Context::default(),
+                loop_ai::SimpleStreamOptions::default(),
+            )
+            .await;
+        assert_eq!(run.message.stop_reason, loop_ai::StopReason::Error);
+        assert_eq!(run.message.raw_stop_reason.as_deref(), raw_stop_reason);
+        assert_eq!(run.message.error_message.as_deref(), Some(message));
+        assert_eq!(run.text(), "Hel");
+    }
+}
 
 #[tokio::test]
 async fn premature_eof_keeps_reasoning_and_fails() {

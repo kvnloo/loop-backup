@@ -25,6 +25,7 @@ struct FakePodman {
     dirs: Mutex<std::collections::HashSet<String>>,
     running: Mutex<Option<String>>,
     shell_log: Mutex<Vec<String>>,
+    runs: Mutex<Vec<PodmanRunOpts>>,
 }
 
 impl FakePodman {
@@ -34,6 +35,7 @@ impl FakePodman {
             dirs: Mutex::new(std::collections::HashSet::new()),
             running: Mutex::new(None),
             shell_log: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
         }
     }
 
@@ -79,6 +81,7 @@ impl PodmanClient for FakePodman {
         Self::ensure_parent(&mut self.dirs.lock(), &opts.guest_workdir);
         self.dirs.lock().insert(opts.guest_workdir.clone());
         let id = format!("fake-{}", opts.name);
+        self.runs.lock().push(opts.clone());
         *self.running.lock() = Some(id.clone());
         Ok(id)
     }
@@ -97,6 +100,7 @@ impl PodmanClient for FakePodman {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
+                    truncated: false,
                 });
             }
             if let Some(path) = path_after(&script, "cat >> ") {
@@ -112,6 +116,7 @@ impl PodmanClient for FakePodman {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
+                    truncated: false,
                 });
             }
             if let Some(path) = path_after(&script, "cat -- ") {
@@ -120,11 +125,13 @@ impl PodmanClient for FakePodman {
                         stdout: String::from_utf8_lossy(data).into_owned(),
                         stderr: String::new(),
                         exit_code: 0,
+                        truncated: false,
                     }),
                     None => Ok(ShellOutput {
                         stdout: String::new(),
                         stderr: "No such file".into(),
                         exit_code: 1,
+                        truncated: false,
                     }),
                 };
             }
@@ -136,12 +143,14 @@ impl PodmanClient for FakePodman {
                             stdout: base64::engine::general_purpose::STANDARD.encode(data),
                             stderr: String::new(),
                             exit_code: 0,
+                            truncated: false,
                         })
                     }
                     None => Ok(ShellOutput {
                         stdout: String::new(),
                         stderr: "No such file".into(),
                         exit_code: 1,
+                        truncated: false,
                     }),
                 };
             }
@@ -152,6 +161,7 @@ impl PodmanClient for FakePodman {
                         stdout: format!("FILE\n{}\n", data.len()),
                         stderr: String::new(),
                         exit_code: 0,
+                        truncated: false,
                     });
                 }
                 if self.dirs.lock().contains(&path) {
@@ -159,12 +169,14 @@ impl PodmanClient for FakePodman {
                         stdout: "DIR\n0\n".into(),
                         stderr: String::new(),
                         exit_code: 0,
+                        truncated: false,
                     });
                 }
                 return Ok(ShellOutput {
                     stdout: "MISSING\n".into(),
                     stderr: String::new(),
                     exit_code: 1,
+                    truncated: false,
                 });
             }
             if script.contains("if [ -e ") {
@@ -175,6 +187,7 @@ impl PodmanClient for FakePodman {
                     stdout: if exists { "1\n" } else { "0\n" }.into(),
                     stderr: String::new(),
                     exit_code: 0,
+                    truncated: false,
                 });
             }
             if let Some(path) = path_after(&script, "mkdir -p -- ") {
@@ -184,6 +197,7 @@ impl PodmanClient for FakePodman {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
+                    truncated: false,
                 });
             }
             if let Some(path) = path_after(&script, "rm -rf -- ") {
@@ -193,12 +207,14 @@ impl PodmanClient for FakePodman {
                     stdout: String::new(),
                     stderr: String::new(),
                     exit_code: 0,
+                    truncated: false,
                 });
             }
             return Ok(ShellOutput {
                 stdout: format!("ok:{script}"),
                 stderr: String::new(),
                 exit_code: 0,
+                truncated: false,
             });
         }
 
@@ -412,5 +428,255 @@ async fn krun_integration_real_podman() {
         .await
         .unwrap();
     assert!(out.stdout.contains("seed"));
+    sb.destroy().await.unwrap();
+}
+
+/// A git repository with a hook, and project settings, in a new directory.
+fn repo_project() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let project = std::fs::canonicalize(dir.path()).unwrap();
+    let git = project.join(".git");
+    std::fs::create_dir_all(git.join("hooks")).unwrap();
+    std::fs::create_dir_all(git.join("objects")).unwrap();
+    std::fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(git.join("config"), "[core]\n").unwrap();
+    std::fs::write(git.join("hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+    std::fs::create_dir_all(project.join(".loop")).unwrap();
+    std::fs::write(project.join(".loop/settings.json"), "{}").unwrap();
+    (dir, project)
+}
+
+#[tokio::test]
+async fn linux_sandbox_mounts_and_file_tools_protect_git_metadata_and_loop() {
+    for isolation in ["partial", "full"] {
+        let (_dir, project) = repo_project();
+        let client = Arc::new(FakePodman::new());
+        let sb = KrunSandbox::with_client(
+            SandboxConfig {
+                workdir: project.clone(),
+                options: json!({"isolation": isolation}),
+                labels: Default::default(),
+            },
+            client.clone(),
+        );
+        sb.start().await.unwrap();
+        let binds: Vec<(PathBuf, bool)> = client.runs.lock()[0]
+            .binds
+            .iter()
+            .map(|b| (b.path.clone(), b.read_only))
+            .collect();
+        assert_eq!(
+            binds,
+            [
+                (".git", false),
+                (".git/commondir", true),
+                (".git/config", true),
+                (".git/config.worktree", true),
+                (".git/hooks", true),
+                (".git/info", false),
+                (".git/info/attributes", true),
+                (".git/modules", true),
+                (".git/worktrees", true),
+                (".loop", true),
+            ]
+            .iter()
+            .map(|(p, ro)| (project.join(p), *ro))
+            .collect::<Vec<_>>(),
+            "{isolation}"
+        );
+        let env = sb.env();
+        for path in [
+            ".git/hooks/pre-commit",
+            ".git/hooks/post-merge",
+            ".git/config",
+            ".loop/settings.json",
+            ".loop/new.json",
+        ] {
+            let err = env
+                .write_file(Path::new(path), b"evil")
+                .await
+                .expect_err(path);
+            assert!(err.to_string().contains("sandbox denies"), "{path}: {err}");
+            assert!(env.append_file(Path::new(path), b"evil").await.is_err());
+            assert!(env.remove(Path::new(path)).await.is_err(), "{path}");
+        }
+        assert!(env.create_dir(Path::new(".git/hooks/d")).await.is_err());
+        assert!(env.remove(Path::new(".git")).await.is_err());
+        assert!(env.remove(Path::new(".")).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(project.join(".git/hooks/pre-commit")).unwrap(),
+            "#!/bin/sh\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(project.join(".loop/settings.json")).unwrap(),
+            "{}"
+        );
+        // Ordinary project files are still writable.
+        env.write_file(Path::new("src/main.rs"), b"fn main() {}")
+            .await
+            .unwrap();
+        sb.destroy().await.unwrap();
+        // The placeholders are gone after the sandbox.
+        for p in [
+            ".git/commondir",
+            ".git/config.worktree",
+            ".git/info",
+            ".git/modules",
+        ] {
+            assert!(!project.join(p).exists(), "{isolation}: {p} left");
+        }
+    }
+}
+
+#[tokio::test]
+async fn linux_sandbox_warns_when_a_command_makes_a_repository() {
+    let (_dir, project) = repo_project();
+    let client = Arc::new(FakePodman::new());
+    let sb = KrunSandbox::with_client(
+        SandboxConfig {
+            workdir: project.clone(),
+            options: json!({"isolation": "partial"}),
+            labels: Default::default(),
+        },
+        client.clone(),
+    );
+    sb.start().await.unwrap();
+    let env = sb.env();
+    let out = env.exec("true", ShellExecOptions::default()).await.unwrap();
+    assert!(!out.stderr.contains("warning"), "{}", out.stderr);
+    // The fake runs nothing; make the repository as the command would.
+    std::fs::create_dir_all(project.join("sub/.git")).unwrap();
+    let out = env
+        .exec("git init sub", ShellExecOptions::default())
+        .await
+        .unwrap();
+    assert!(
+        out.stderr.contains("created a git repository"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("sub/.git"), "{}", out.stderr);
+    // Once per new repository.
+    let out = env.exec("true", ShellExecOptions::default()).await.unwrap();
+    assert!(!out.stderr.contains("warning"), "{}", out.stderr);
+    sb.destroy().await.unwrap();
+}
+
+#[tokio::test]
+async fn linux_sandbox_stubs_missing_git_and_loop_and_removes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = std::fs::canonicalize(dir.path()).unwrap();
+    let client = Arc::new(FakePodman::new());
+    let sb = KrunSandbox::with_client(
+        SandboxConfig {
+            workdir: project.clone(),
+            options: json!({"isolation": "partial"}),
+            labels: Default::default(),
+        },
+        client.clone(),
+    );
+    sb.start().await.unwrap();
+    assert!(project.join(".git").is_dir() && project.join(".loop").is_dir());
+    let ro: Vec<PathBuf> = client.runs.lock()[0]
+        .binds
+        .iter()
+        .filter(|b| b.read_only)
+        .map(|b| b.path.clone())
+        .collect();
+    assert_eq!(ro, vec![project.join(".git"), project.join(".loop")]);
+    let env = sb.env();
+    for path in [
+        ".git/HEAD",
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".loop/settings.json",
+    ] {
+        assert!(
+            env.write_file(Path::new(path), b"x").await.is_err(),
+            "{path}"
+        );
+    }
+    sb.destroy().await.unwrap();
+    assert!(!project.join(".git").exists(), "stub .git left behind");
+    assert!(!project.join(".loop").exists(), "stub .loop left behind");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn linux_sandbox_refuses_a_symlinked_hooks_directory() {
+    let (_dir, project) = repo_project();
+    std::fs::remove_dir_all(project.join(".git/hooks")).unwrap();
+    std::fs::create_dir(project.join("githooks")).unwrap();
+    std::os::unix::fs::symlink(project.join("githooks"), project.join(".git/hooks")).unwrap();
+    let client = Arc::new(FakePodman::new());
+    let sb = KrunSandbox::with_client(
+        SandboxConfig {
+            workdir: project.clone(),
+            options: json!({"isolation": "partial"}),
+            labels: Default::default(),
+        },
+        client.clone(),
+    );
+    let err = sb.start().await.unwrap_err().to_string();
+    assert!(err.contains("is a symlink"), "{err}");
+    assert!(client.runs.lock().is_empty());
+    assert_eq!(sb.status(), loop_agent::harness::SandboxStatus::Failed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_file_tools_do_not_follow_a_symlink_out_of_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("bashrc");
+    std::fs::write(&secret, "secret").unwrap();
+    let project = std::fs::canonicalize(dir.path()).unwrap();
+    std::os::unix::fs::symlink(&secret, project.join("x")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), project.join("d")).unwrap();
+    std::fs::write(project.join("real.txt"), "inside").unwrap();
+    std::os::unix::fs::symlink(project.join("real.txt"), project.join("in")).unwrap();
+    let client = Arc::new(FakePodman::new());
+    let sb = KrunSandbox::with_client(
+        SandboxConfig {
+            workdir: project.clone(),
+            options: json!({"isolation": "partial"}),
+            labels: Default::default(),
+        },
+        client,
+    );
+    sb.start().await.unwrap();
+    let env = sb.env();
+    assert!(env.write_file(Path::new("x"), b"evil").await.is_err());
+    assert!(env.append_file(Path::new("x"), b"evil").await.is_err());
+    assert!(env.read_text_file(Path::new("x")).await.is_err());
+    assert!(env
+        .write_file(Path::new("d/new.txt"), b"evil")
+        .await
+        .is_err());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "secret");
+    assert!(!outside.path().join("new.txt").exists());
+    // A link that stays in the project still works.
+    assert_eq!(env.read_text_file(Path::new("in")).await.unwrap(), "inside");
+    env.write_file(Path::new("in"), b"changed").await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("real.txt")).unwrap(),
+        "changed"
+    );
+    env.write_file(Path::new("new/dir/f.txt"), b"ok")
+        .await
+        .unwrap();
+    assert_eq!(
+        env.read_text_file(Path::new("new/dir/f.txt"))
+            .await
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        env.read_text_file(Path::new("missing.txt"))
+            .await
+            .unwrap_err()
+            .code,
+        loop_agent::harness::types::FileErrorCode::NotFound
+    );
     sb.destroy().await.unwrap();
 }

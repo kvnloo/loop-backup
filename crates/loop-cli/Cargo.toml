@@ -7,13 +7,16 @@ rust-version.workspace = true
 description = "Interactive coding agent CLI"
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "loop"
 path = "src/main.rs"
 
 [features]
 default = ["telemetry", "usage"]
-orchestration = ["loop-agent/orchestration", "dep:loop-orchestration"]
+orchestration = ["loop-runtime/orchestration","loop-agent/orchestration", "dep:loop-orchestration"]
 # Anonymous local usage log, and optional Langfuse / OTLP export (`/tracing`,
 # `--trace-*` flags). Build with `--no-default-features` to leave out.
 telemetry = ["loop-agent/telemetry", "loop-app-core/telemetry", "dep:loop-telemetry"]
@@ -35,6 +38,7 @@ loop-telemetry = { workspace = true, optional = true }
 loop-dashboard = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 serde_yaml = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -85,6 +89,8 @@ required-features = ["telemetry"]
 
 [dev-dependencies]
 rusqlite = { workspace = true, features = ["bundled"] }
+flate2 = { workspace = true }
+zip = { workspace = true }
 tempfile = { workspace = true }
 loop-test-support = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }

@@ -48,7 +48,6 @@ struct CachedSession {
     entries: Vec<SessionTreeEntry>,
     entry_ids: HashSet<String>,
     leaf_id: Option<String>,
-    operation_key: String,
 }
 
 struct JsonlSessionStoreInner {
@@ -229,7 +228,6 @@ impl JsonlSessionStoreInner {
         }
         let meta = metadata_from_header(header.clone(), path);
         let leaf_id = compute_leaf_id(&entries);
-        let operation_key = document_operation_key(&header.cwd, &path_file_name(path));
         self.cache.lock().insert(
             path.to_string(),
             CachedSession {
@@ -237,7 +235,6 @@ impl JsonlSessionStoreInner {
                 entries: entries.clone(),
                 entry_ids,
                 leaf_id,
-                operation_key,
             },
         );
         self.id_to_path
@@ -255,7 +252,6 @@ impl JsonlSessionStoreInner {
         id: String,
         timestamp_iso: String,
         file_name: String,
-        operation_key: String,
         cwd: String,
         cwd_meta: Option<String>,
         name: Option<String>,
@@ -332,19 +328,16 @@ impl JsonlSessionStoreInner {
                 entries: entries.clone(),
                 entry_ids,
                 leaf_id,
-                operation_key,
             },
         );
         self.id_to_path.lock().insert(id, path);
         Ok(meta)
     }
 
+    /// The queue key for a session file. It depends only on the path, so a
+    /// session gets the same key before and after it is cached.
     fn operation_key_for_path(&self, path: &str) -> String {
-        self.cache
-            .lock()
-            .get(path)
-            .map(|c| c.operation_key.clone())
-            .unwrap_or_else(|| format!("document:{path}"))
+        format!("document:{path}")
     }
 }
 
@@ -522,14 +515,13 @@ impl SessionStore for JsonlSessionStore {
         let operation_key = document_operation_key(&cwd_encoded, &file_name);
         self.inner
             .operations
-            .enqueue(operation_key.clone(), || async {
+            .enqueue(operation_key, || async {
                 let meta = self
                     .inner
                     .create_document(
                         id,
                         timestamp_iso,
                         file_name,
-                        operation_key,
                         cwd_encoded,
                         cwd_meta,
                         name,
@@ -613,50 +605,60 @@ impl SessionStore for JsonlSessionStore {
         self.inner.assert_open()?;
         let path = self.inner.resolve_path_for_id(session_id).await?;
         let operation_key = self.inner.operation_key_for_path(&path);
-        self.inner
-            .operations
-            .enqueue(operation_key, || async {
-                if !self
-                    .inner
-                    .fs
-                    .exists(Path::new(&path))
-                    .await
-                    .map_err(|e| SessionError::Io(e.message))?
-                {
-                    return Err(SessionError::NotFound(path.clone()));
-                }
-                if !self.inner.cache.lock().contains_key(&path) {
-                    self.inner.load_document(&path).await?;
-                }
-                let (entry, append_line) = {
-                    let mut cache = self.inner.cache.lock();
-                    let session = cache
-                        .get_mut(&path)
-                        .ok_or_else(|| SessionError::NotFound(path.clone()))?;
-                    let parent_id = session.leaf_id.clone();
-                    let id = loop_ai::new_id();
-                    let ts = now_ms();
-                    let entry = pending_to_entry(pending, id, parent_id, ts);
-                    if session.entry_ids.contains(entry.id()) {
-                        return Err(SessionError::Invalid(format!(
-                            "Entry {} already exists",
-                            entry.id()
-                        )));
+        // The write runs in its own task, which holds this session's queue
+        // slot until it finishes. If the caller is dropped part-way, the line
+        // still lands and the cache still records it, so the next write gets
+        // the right parent.
+        let inner = Arc::clone(&self.inner);
+        let task = tokio::spawn(async move {
+            let inner = &inner;
+            inner
+                .operations
+                .enqueue(operation_key, || async {
+                    if !inner
+                        .fs
+                        .exists(Path::new(&path))
+                        .await
+                        .map_err(|e| SessionError::Io(e.message))?
+                    {
+                        return Err(SessionError::NotFound(path.clone()));
                     }
-                    let append_line = format!(
-                        "{}\n",
-                        serde_json::to_string(&entry)
-                            .map_err(|e| SessionError::Storage(e.to_string()))?
-                    );
-                    (entry, append_line)
-                };
-                self.inner
-                    .fs
-                    .append_file(Path::new(&path), append_line.as_bytes())
-                    .await
-                    .map_err(|e| SessionError::Io(e.message))?;
-                {
-                    let mut cache = self.inner.cache.lock();
+                    if !inner.cache.lock().contains_key(&path) {
+                        inner.load_document(&path).await?;
+                    }
+                    let (entry, append_line) = {
+                        let mut cache = inner.cache.lock();
+                        let session = cache
+                            .get_mut(&path)
+                            .ok_or_else(|| SessionError::NotFound(path.clone()))?;
+                        let parent_id = session.leaf_id.clone();
+                        let id = loop_ai::new_id();
+                        let ts = now_ms();
+                        let entry = pending_to_entry(pending, id, parent_id, ts);
+                        if session.entry_ids.contains(entry.id()) {
+                            return Err(SessionError::Invalid(format!(
+                                "Entry {} already exists",
+                                entry.id()
+                            )));
+                        }
+                        let append_line = format!(
+                            "{}\n",
+                            serde_json::to_string(&entry)
+                                .map_err(|e| SessionError::Storage(e.to_string()))?
+                        );
+                        (entry, append_line)
+                    };
+                    if let Err(e) = inner
+                        .fs
+                        .append_file(Path::new(&path), append_line.as_bytes())
+                        .await
+                    {
+                        // Part of the line may be on disk. Forget the cache so
+                        // the next operation reloads the file.
+                        inner.cache.lock().remove(&path);
+                        return Err(SessionError::Io(e.message));
+                    }
+                    let mut cache = inner.cache.lock();
                     let session = cache
                         .get_mut(&path)
                         .ok_or_else(|| SessionError::NotFound(path.clone()))?;
@@ -667,10 +669,17 @@ impl SessionStore for JsonlSessionStore {
                         session.leaf_id = Some(entry.id().to_string());
                     }
                     session.entries.push(entry.clone());
-                }
-                Ok(entry)
-            })
-            .await
+                    Ok(entry)
+                })
+                .await
+        });
+        match task.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err(SessionError::Storage(format!(
+                "session write task failed: {e}"
+            ))),
+        }
     }
 
     async fn delete(&self, id: &str) -> Result<(), SessionError> {
@@ -746,14 +755,13 @@ impl SessionStore for JsonlSessionStore {
         let operation_key = document_operation_key(&cwd_encoded, &file_name);
         self.inner
             .operations
-            .enqueue(operation_key.clone(), || async {
+            .enqueue(operation_key, || async {
                 let meta = self
                     .inner
                     .create_document(
                         id,
                         timestamp_iso,
                         file_name,
-                        operation_key,
                         cwd_encoded,
                         cwd_meta,
                         name,
@@ -765,14 +773,6 @@ impl SessionStore for JsonlSessionStore {
             })
             .await
     }
-}
-
-fn path_file_name(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(path)
-        .to_string()
 }
 
 fn cwd_for_storage(cwd: Option<String>) -> (String, Option<String>) {
@@ -985,6 +985,13 @@ fn pending_to_entry(
             parent_id,
             timestamp,
             name,
+        },
+        PendingSessionWrite::Custom { custom_type, data } => SessionTreeEntry::Custom {
+            id,
+            parent_id,
+            timestamp,
+            custom_type,
+            data,
         },
     }
 }

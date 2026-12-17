@@ -6,6 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 description = "Verified Loop updates, rollback, and program removal"
 
+[lints]
+workspace = true
+
 [dependencies]
 dirs.workspace = true
 reqwest.workspace = true
@@ -19,12 +22,6 @@ semver.workspace = true
 self-replace.workspace = true
 percent-encoding.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-zip.workspace = true
-# Enable the Rust backend for zip's optional flate2 reader.
-flate2.workspace = true
-
-[target.'cfg(not(windows))'.dependencies]
 flate2.workspace = true
 tar.workspace = true
 

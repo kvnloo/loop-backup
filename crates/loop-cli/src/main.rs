@@ -1,5 +1,8 @@
 //! Loop — interactive coding agent CLI by Soket AI.
 
+#[cfg(not(unix))]
+compile_error!("Loop supports Linux and macOS only");
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
@@ -55,9 +58,17 @@ struct Cli {
     #[arg(long, global = true)]
     no_web: bool,
 
-    /// Permission mode: read-only, ask (default), accept-edits or full-access.
+    /// Permission mode: read-only, ask (default), accept-edits, full-access or plan.
     #[arg(long, global = true, value_name = "MODE")]
     permission_mode: Option<String>,
+
+    /// Runtime socket path or authenticated ws:// URL.
+    #[arg(long, global = true)]
+    connect: Option<String>,
+
+    /// Private WebSocket token file; otherwise use LOOP_RUNTIME_TOKEN.
+    #[arg(long, global = true, requires = "connect")]
+    token_file: Option<PathBuf>,
 
     /// Print mode: send one prompt and exit (non-interactive).
     #[arg(long, global = true)]
@@ -145,6 +156,11 @@ enum RuntimeCommand {
     /// effect only through that flag, never from settings. The global
     /// `--cwd` sets the folder for Sessions that name none.
     Start {
+        #[arg(long, hide = true)]
+        auto_started: bool,
+        /// Also serve WebSocket clients on a loopback IP address and port.
+        #[arg(long)]
+        listen: Option<std::net::SocketAddr>,
         /// Socket path (default: `run/runtime.sock` in the agent directory).
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -156,11 +172,49 @@ enum RuntimeCommand {
         /// `runtime.maxActiveTurns` in settings.json, else 8].
         #[arg(long)]
         max_active_turns: Option<usize>,
+        /// Lock the tools of every Session for the life of the Runtime.
+        /// `chat`: only reading files in the workspace and the web tools; no
+        /// shell, file changes, Subagents, workflows, MCP servers or hooks.
+        /// Nothing can widen it [default: the `LOOP_TOOL_LOCK` environment
+        /// variable, else no lock].
+        #[arg(long, value_name = "LOCK")]
+        tool_lock: Option<String>,
+        /// With `--tool-lock`: the folder every Session must be in; a
+        /// Session folder outside it is refused. Required with a lock
+        /// [default: the `LOOP_TOOL_LOCK_ROOT` environment variable].
+        #[arg(long, value_name = "DIR")]
+        tool_lock_root: Option<PathBuf>,
+        /// UNSTABLE, not for real users yet: serve a trusted Edge Gateway
+        /// on this loopback IP address and port. The gateway names the end
+        /// user of each connection at its handshake. Needs
+        /// `--unstable-edge-token-file` and `--tool-lock` [default: off].
+        #[arg(
+            long = "unstable-edge-listen",
+            value_name = "ADDR",
+            requires = "edge_token_file"
+        )]
+        edge_listen: Option<std::net::SocketAddr>,
+        /// UNSTABLE, with `--unstable-edge-listen`: a private (0600) file
+        /// of at least 32 bytes that holds the gateway's bearer token,
+        /// outside the agent directory. It must differ from the Runtime
+        /// token.
+        #[arg(
+            long = "unstable-edge-token-file",
+            value_name = "FILE",
+            requires = "edge_listen"
+        )]
+        edge_token_file: Option<PathBuf>,
     },
     /// Ask the running Runtime to stop, through its socket, and wait up to
     /// 10 s for it to go. Never signals a process.
     Stop {
         /// Socket path (default: `run/runtime.sock` in the agent directory).
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Restart as a detached owner without an idle timeout.
+    Restart {
+        /// Runtime socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -190,6 +244,12 @@ enum SessionCommand {
         /// Runtime socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Runtime WebSocket URL (use an SSH tunnel for another host).
+        #[arg(long, conflicts_with = "socket")]
+        url: Option<String>,
+        /// Private token file; otherwise read LOOP_RUNTIME_TOKEN.
+        #[arg(long, requires = "url")]
+        token_file: Option<PathBuf>,
     },
     /// Create a Session and attach to it. Ctrl+D detaches.
     New {
@@ -208,6 +268,12 @@ enum SessionCommand {
         /// Runtime socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Runtime WebSocket URL (use an SSH tunnel for another host).
+        #[arg(long, conflicts_with = "socket")]
+        url: Option<String>,
+        /// Private token file; otherwise read LOOP_RUNTIME_TOKEN.
+        #[arg(long, requires = "url")]
+        token_file: Option<PathBuf>,
     },
     /// Unload a Session from the Runtime. Its history is kept, and
     /// `loop session attach` loads it again.
@@ -227,8 +293,17 @@ enum SessionCommand {
     },
 }
 
+fn main() {
+    // First, before the async runtime and argument parsing: `loop
+    // __doc-to-text <format>` is the document reader child the read and
+    // write tools start, and in every other process this binary becomes
+    // that reader.
+    loop_agent::harness::run_document_reader_child();
+    async_main();
+}
+
 #[tokio::main]
-async fn main() {
+async fn async_main() {
     if let Err(e) = real_main().await {
         eprintln!("loop: {e:#}");
         std::process::exit(1);
@@ -326,24 +401,50 @@ async fn real_main() -> anyhow::Result<()> {
                 use loop_cli::runtime_cmd;
                 return match command {
                     RuntimeCommand::Start {
+                        auto_started,
+                        listen,
                         socket,
                         max_sessions,
                         max_active_turns,
+                        tool_lock,
+                        tool_lock_root,
+                        edge_listen,
+                        edge_token_file,
                     } => {
                         let cwd = match &cli.cwd {
                             Some(cwd) => std::path::absolute(cwd)?,
                             None => std::env::current_dir()?,
                         };
                         runtime_cmd::start(runtime_cmd::StartArgs {
+                            auto_started: *auto_started,
+                            listen: *listen,
                             socket: socket.clone(),
                             max_sessions: *max_sessions,
                             max_active_turns: *max_active_turns,
                             permission_mode: cli.permission_mode.clone(),
+                            provider: cli.provider.clone(),
+                            model: cli.model.clone(),
                             cwd,
+                            tool_lock: tool_lock.clone(),
+                            tool_lock_root: tool_lock_root.clone(),
+                            edge_listen: *edge_listen,
+                            edge_token_file: edge_token_file.clone(),
                         })
                         .await
                     }
                     RuntimeCommand::Stop { socket } => runtime_cmd::stop(socket.clone()).await,
+                    RuntimeCommand::Restart { socket } => {
+                        let cwd = cli.cwd.clone().unwrap_or(std::env::current_dir()?);
+                        loop_cli::runtime_launch::restart(
+                            socket.clone(),
+                            &cwd,
+                            loop_cli::runtime_launch::ModelFlags {
+                                provider: cli.provider.clone(),
+                                model: cli.model.clone(),
+                            },
+                        )
+                        .await
+                    }
                     RuntimeCommand::Status { socket, json } => {
                         if !runtime_cmd::status(socket.clone(), *json).await? {
                             std::process::exit(1);
@@ -355,7 +456,15 @@ async fn real_main() -> anyhow::Result<()> {
             Commands::Session(command) => {
                 use loop_cli::session_cmd::{run, SessionArgs};
                 let args = match command {
-                    SessionCommand::List { all, json, socket } => SessionArgs {
+                    SessionCommand::List {
+                        all,
+                        json,
+                        socket,
+                        url,
+                        token_file,
+                    } => SessionArgs {
+                        url: url.clone(),
+                        token_file: token_file.clone(),
                         cwd: cli.cwd.clone(),
                         socket: socket.clone(),
                         all: *all,
@@ -366,9 +475,18 @@ async fn real_main() -> anyhow::Result<()> {
                         new: true,
                         cwd: cwd.clone().or(cli.cwd.clone()),
                         socket: socket.clone(),
+                        provider: cli.provider.clone(),
+                        model: cli.model.clone(),
                         ..Default::default()
                     },
-                    SessionCommand::Attach { id, socket } => SessionArgs {
+                    SessionCommand::Attach {
+                        id,
+                        socket,
+                        url,
+                        token_file,
+                    } => SessionArgs {
+                        url: url.clone(),
+                        token_file: token_file.clone(),
                         id: Some(id.clone()),
                         socket: socket.clone(),
                         ..Default::default()
@@ -475,7 +593,7 @@ async fn real_main() -> anyhow::Result<()> {
     if let Some(mode) = &cli.permission_mode {
         if loop_app_core::permissions::PermissionMode::parse(mode).is_none() {
             anyhow::bail!(
-                "unknown --permission-mode `{mode}`: use read-only, ask, accept-edits or full-access"
+                "unknown --permission-mode `{mode}`: use read-only, ask, accept-edits, full-access or plan"
             );
         }
     }
@@ -487,6 +605,86 @@ async fn real_main() -> anyhow::Result<()> {
         interactive,
     ) {
         tracing::warn!(%error, "could not register signal handlers");
+    }
+    // Subscription admission stays in-process, including a saved default.
+    let saved_subscription_default = (!explicit_model || startup_sessions.is_some())
+        && config::Settings::load_file(&config::paths::settings_path(&agent_dir))
+            .ok()
+            .and_then(|s| s.selected_model().map(|(p, _)| p.to_owned()))
+            .is_some_and(|p| loop_app_core::agents::subscription_ids(&agent_dir).contains(&p));
+    let mut fallback_notice: Option<String> = None;
+    if interactive && pending_agent.is_none() && !saved_subscription_default {
+        let opts = BootstrapOpts {
+            cwd: std::fs::canonicalize(&cwd)?,
+            provider: provider.clone(),
+            model: model.clone(),
+            theme: cli.theme.clone(),
+            system_prompt: cli.system_prompt.clone(),
+            append_system_prompt: cli.append_system_prompt.clone(),
+            no_context_files: cli.no_context_files,
+            no_web: cli.no_web,
+            permission_mode: cli.permission_mode.clone(),
+            interactive: true,
+            session_id: cli.resume.clone(),
+            agent: None,
+        };
+        let connected = async {
+            // Trust must be recorded on the host before the daemon loads any
+            // project settings or hooks for a newly opened local workspace.
+            if cli.connect.is_none() {
+                let mut trust =
+                    config::trust::TrustStore::load(config::paths::trust_path(&agent_dir))?;
+                let settings =
+                    config::Settings::load_file(&config::paths::settings_path(&agent_dir))?;
+                loop_app_core::runtime::resolve_trust(&mut trust, &opts.cwd, &settings, true)?;
+            }
+            let host = std::sync::Arc::new(loop_cli::surface_client::RemoteHost::default());
+            let remote = loop_cli::runtime_launch::launch(
+                cli.connect.as_deref(),
+                cli.token_file.as_deref(),
+                &agent_dir,
+                &opts.cwd,
+                host.clone(),
+            )
+            .await?;
+            let resume = match startup_sessions {
+                Some(loop_cli::StartupSessions::Pick) => Some(""),
+                _ => cli.resume.as_deref(),
+            };
+            loop_cli::runtime_launch::open(remote, host, &opts, resume, cli.continue_last).await
+        }
+        .await;
+        match connected {
+            Ok(mut client) => {
+                client.debug = debug;
+                client.debug_log_path = debug_log_path;
+                let result = loop_cli::app::run(client).await;
+                #[cfg(feature = "telemetry")]
+                print_mode::shutdown_telemetry(&telemetry).await;
+                return result;
+            }
+            // An explicit target is what the user asked for; running somewhere
+            // else would silently use a different provider and machine.
+            Err(error) if cli.connect.is_some() => {
+                eprintln!("loop: {error}");
+                std::process::exit(1);
+            }
+            Err(error) => {
+                let line = format!(
+                    "{error}; using in-process mode for this run (Runtime log: {})",
+                    agent_dir.join("logs/runtime.log").display()
+                );
+                // A terminal UI takes the screen next, so it shows the line
+                // as its first notice; scripts and pipes get it on stderr.
+                if std::io::IsTerminal::is_terminal(&std::io::stderr())
+                    && std::io::IsTerminal::is_terminal(&std::io::stdout())
+                {
+                    fallback_notice = Some(line);
+                } else {
+                    eprintln!("loop: {line}");
+                }
+            }
+        }
     }
     let mut runtime = bootstrap_cli(BootstrapOpts {
         cwd,
@@ -525,6 +723,7 @@ async fn real_main() -> anyhow::Result<()> {
         .flatten();
     runtime.pending_agent = pending_agent.or(saved_subscription);
     runtime.startup_sessions = startup_sessions;
+    runtime.startup_notices.extend(fallback_notice);
     runtime.debug = debug;
     runtime.debug_log_path = debug_log_path;
     #[cfg(feature = "telemetry")]
@@ -564,7 +763,7 @@ async fn real_main() -> anyhow::Result<()> {
             Err(err) => Err(err),
         }
     } else {
-        loop_cli::app::run(runtime).await
+        loop_cli::app::run(runtime.into()).await
     };
     // Idempotent: the TUI and `--print` already released.
     release().await;
@@ -600,12 +799,39 @@ mod tests {
     }
 
     #[test]
+    fn interactive_connection_and_continue_flags_parse() {
+        let cli = parse(&["loop", "-c", "--connect", "/tmp/runtime.sock"]);
+        assert!(!cli.continue_last);
+        assert!(cli.no_context_files);
+        assert_eq!(cli.connect.as_deref(), Some("/tmp/runtime.sock"));
+        assert!(parse(&["loop", "-c", "--resume", "id"]).no_context_files);
+        assert!(parse(&["loop", "--continue"]).continue_last);
+
+        let cli = parse(&[
+            "loop",
+            "--resume",
+            "session",
+            "--connect",
+            "ws://127.0.0.1:9",
+            "--token-file",
+            "/tmp/token",
+        ]);
+        assert_eq!(cli.resume.as_deref(), Some("session"));
+        assert_eq!(cli.token_file, Some("/tmp/token".into()));
+        assert!(matches!(
+            parse(&["loop", "runtime", "restart"]).command,
+            Some(Commands::Runtime(RuntimeCommand::Restart { .. }))
+        ));
+    }
+
+    #[test]
     fn runtime_subcommands_parse() {
         let cli = parse(&["loop", "runtime", "start"]);
         let Some(Commands::Runtime(RuntimeCommand::Start {
             socket,
             max_sessions,
             max_active_turns,
+            ..
         })) = cli.command
         else {
             panic!("not runtime start")
@@ -632,12 +858,85 @@ mod tests {
             socket,
             max_sessions,
             max_active_turns,
+            ..
         })) = cli.command
         else {
             panic!("not runtime start")
         };
         assert_eq!(socket, Some(PathBuf::from("/tmp/x.sock")));
         assert_eq!((max_sessions, max_active_turns), (Some(3), Some(2)));
+        let cli = parse(&[
+            "loop",
+            "runtime",
+            "start",
+            "--tool-lock",
+            "chat",
+            "--tool-lock-root",
+            "/srv/users",
+        ]);
+        let Some(Commands::Runtime(RuntimeCommand::Start {
+            tool_lock,
+            tool_lock_root,
+            ..
+        })) = cli.command
+        else {
+            panic!("not runtime start")
+        };
+        assert_eq!(tool_lock.as_deref(), Some("chat"));
+        assert_eq!(tool_lock_root, Some(PathBuf::from("/srv/users")));
+        let cli = parse(&[
+            "loop",
+            "runtime",
+            "start",
+            "--unstable-edge-listen",
+            "127.0.0.1:7801",
+            "--unstable-edge-token-file",
+            "/run/edge.token",
+        ]);
+        let Some(Commands::Runtime(RuntimeCommand::Start {
+            edge_listen,
+            edge_token_file,
+            ..
+        })) = cli.command
+        else {
+            panic!("not runtime start")
+        };
+        assert_eq!(edge_listen, Some("127.0.0.1:7801".parse().unwrap()));
+        assert_eq!(edge_token_file, Some(PathBuf::from("/run/edge.token")));
+        // Each needs the other.
+        for args in [
+            &[
+                "loop",
+                "runtime",
+                "start",
+                "--unstable-edge-listen",
+                "127.0.0.1:7801",
+            ][..],
+            &[
+                "loop",
+                "runtime",
+                "start",
+                "--unstable-edge-token-file",
+                "/run/edge.token",
+            ][..],
+            // The old, stable-sounding names are gone.
+            &[
+                "loop",
+                "runtime",
+                "start",
+                "--edge-listen",
+                "127.0.0.1:7801",
+            ][..],
+            &[
+                "loop",
+                "runtime",
+                "start",
+                "--edge-token-file",
+                "/run/edge.token",
+            ][..],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
         let cli = parse(&["loop", "runtime", "stop", "--socket", "/tmp/x.sock"]);
         assert!(matches!(
             cli.command,
@@ -662,7 +961,8 @@ mod tests {
             Some(Commands::Session(SessionCommand::List {
                 all: true,
                 json: true,
-                socket: None
+                socket: None,
+                ..
             }))
         ));
         let cli = parse(&[

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 //! Runtime end to end: the real `loop runtime start` and `loop session` binaries against
 //! a fake OpenAI-compatible model, with isolated agent and Session directories.
 
@@ -9,20 +8,17 @@ use loop_protocol::{
 use loop_runtime::log::{EventKind, EventLog, SqliteEventLog};
 use loop_test_support::{FakeHttpServer, FakeResponse, RecordedRequest};
 use serde_json::{json, Value};
-use std::{
-    path::PathBuf,
-    process::Stdio,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, ChildStdin, Command},
-};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
 
 const TEST_LIMIT: Duration = Duration::from_secs(120);
 const WAIT: Duration = Duration::from_secs(30);
 const PROVIDER_ENV: &[&str] = &[
+    "LOOP_RUNTIME_TOKEN",
     "SOKET_API_KEY",
     "TENSORSTUDIO_API_KEY",
     "LOOP_API_KEY",
@@ -73,6 +69,255 @@ async fn bounded<F: std::future::Future>(test: F) -> F::Output {
     tokio::time::timeout(TEST_LIMIT, test)
         .await
         .expect("test timed out")
+}
+
+#[tokio::test]
+async fn websocket_clients_list_attach_and_cannot_call_host_methods() {
+    bounded(async {
+        use loop_protocol::rpc::methods;
+        use loop_wire::{Connection, Incoming, RpcError};
+        let fx = Fixture::new();
+        let serve = fx.serve_with(&["--listen", "127.0.0.1:0"]).await;
+        let local = fx.client().await;
+        let status = serde_json::to_value(local.status().await.unwrap()).unwrap();
+        let url = status["listen_url"].as_str().expect("WebSocket listen URL");
+        let token_file = fx.agent.join("run/runtime.token");
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let address = url.strip_prefix("ws://").unwrap().trim_end_matches('/');
+        for auth in [String::new(), "Authorization: Bearer wrong\r\n".to_owned()] {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            stream.write_all(format!("GET / HTTP/1.1\r\nHost: {address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{auth}\r\n").as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+        }
+        let remote = loop_wire::RemoteBackend::connect_websocket(url, token.trim(),
+            loop_protocol::rpc::PeerInfo { name: "ws-library".into(), version: "0".into() }, Arc::new(Refuse)).await.unwrap();
+        assert!(!remote.capabilities().host_defaults && !remote.capabilities().host_usage);
+        let session = local.new_session(SessionSpec { cwd: Some(fx.work.clone()), ..Default::default() }).await.unwrap();
+        let id = session.key.to_string();
+        assert_eq!(remote.list().await.unwrap()[0].r#ref.key, session.key);
+        remote.shutdown().await;
+        let listing = fx.session(&["list", "--json", "--url", url, "--token-file", token_file.to_str().unwrap()]).finish().await;
+        assert_eq!(sessions(&listing)[0].r#ref.key, session.key);
+        let mut cmd = fx.command(&["session", "attach", &id, "--url", url]);
+        cmd.env("LOOP_RUNTIME_TOKEN", token.trim());
+        let mut surface = Proc::spawn(cmd);
+        surface.wait_text("Attached").await;
+        surface.line("hellows").await;
+        surface.wait_text("reply hellows").await;
+        let output = surface.finish().await;
+        assert!(!output.contains(token.trim()));
+        let replay = fx.session(&["attach", &id, "--url", url, "--token-file", token_file.to_str().unwrap()]).finish().await;
+        assert!(replay.contains("reply hellows"), "{replay}");
+
+        // Bypass client capability checks to prove enforcement at dispatch.
+        let transport = loop_wire::socket::websocket_connect(url, token.trim()).await.unwrap();
+        let (conn, mut incoming) = Connection::new(transport);
+        let resolver = conn.clone();
+        tokio::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                if let Incoming::Response { id, result } = message {
+                    resolver.resolve(id, result).await;
+                }
+            }
+            resolver.fail_pending().await;
+        });
+        conn.request(methods::INITIALIZE, json!({"protocol_version":1,"client_info":{"name":"ws-test","version":"0"}})).await.unwrap();
+        for method in methods::HOST_ONLY {
+            assert!(matches!(conn.request(method, json!({})).await,
+                Err(RpcError::Remote { code, .. }) if code == loop_protocol::rpc::error_codes::FORBIDDEN), "{method}");
+        }
+        for trusted in [true, false] {
+            assert!(matches!(conn.request(methods::WORKSPACE_TRUST, json!({"workspace_id":"unknown","trusted":trusted})).await,
+                Err(RpcError::Remote { code, .. }) if code == loop_protocol::rpc::error_codes::FORBIDDEN));
+        }
+        assert!(local.status().await.is_ok(), "remote stop must not shut down the Runtime");
+        conn.close();
+        serve.stop().await;
+    }).await;
+}
+
+/// At least 32 bytes, as the Runtime requires of an edge token.
+const EDGE_SECRET: &str = "edge-secret-token-edge-secret-token-0123";
+
+#[tokio::test]
+async fn an_edge_gateway_names_the_user_and_each_token_opens_only_its_listener() {
+    bounded(async {
+        use loop_protocol::rpc::{methods, InitializeResult};
+        use loop_protocol::{Caller, Principal, PrincipalKind, Tenant};
+        use loop_wire::{Connection, Incoming};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let fx = Fixture::new();
+        let private = fx.home.join("edge");
+        std::fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let token_file = private.join("edge.token");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&token_file)
+            .unwrap();
+        std::fs::write(&token_file, format!("{EDGE_SECRET}\n")).unwrap();
+        let edge_flags = [
+            "--unstable-edge-listen",
+            "127.0.0.1:0",
+            "--unstable-edge-token-file",
+            token_file.to_str().unwrap(),
+        ];
+        // Without a tool lock the edge listener is refused at start.
+        let mut args = vec!["runtime", "start", "--listen", "127.0.0.1:0"];
+        args.extend_from_slice(&edge_flags);
+        let refused = fx.command(&args).output().await.unwrap();
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains("needs --tool-lock chat"), "{error}");
+        let root = fx.work.to_str().unwrap().to_owned();
+        let mut args = vec!["--listen", "127.0.0.1:0", "--tool-lock", "chat", "--tool-lock-root", &root];
+        args.extend_from_slice(&edge_flags);
+        let serve = fx.serve_with(&args).await;
+        serve.wait_text("Edge Gateway listener on ws://").await;
+        let output = serve.output();
+        let edge_url = output
+            .split("Edge Gateway listener on ")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap()
+            .trim()
+            .to_owned();
+        let local = fx.client().await;
+        let status = serde_json::to_value(local.status().await.unwrap()).unwrap();
+        let user_url = status["listen_url"].as_str().unwrap().to_owned();
+        let runtime_token = std::fs::read_to_string(fx.agent.join("run/runtime.token")).unwrap();
+
+        // Each token opens only its own listener.
+        let refused = loop_wire::socket::websocket_connect(&edge_url, runtime_token.trim()).await;
+        assert_eq!(refused.err().map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied));
+        let refused = loop_wire::socket::websocket_connect(&user_url, EDGE_SECRET).await;
+        assert_eq!(refused.err().map(|e| e.kind()), Some(std::io::ErrorKind::PermissionDenied));
+
+        // The gateway names a user; initialize reports that user.
+        let principal =
+            Principal::new(PrincipalKind::Person, "https://idp.example", "user-1").unwrap();
+        let caller = Caller::asserted(principal, Tenant::new("acme").unwrap()).unwrap();
+        let transport =
+            loop_wire::socket::websocket_connect_edge(&edge_url, EDGE_SECRET, &caller)
+                .await
+                .unwrap();
+        let (conn, mut incoming) = Connection::new(transport);
+        let resolver = conn.clone();
+        tokio::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                if let Incoming::Response { id, result } = message {
+                    resolver.resolve(id, result).await;
+                }
+            }
+            resolver.fail_pending().await;
+        });
+        let initialized = conn
+            .request(
+                methods::INITIALIZE,
+                json!({"protocol_version": 1, "client_info": {"name": "gateway", "version": "0"},
+                       "tenant": "local", "principal": {"kind": "person", "issuer": "local", "id": "uid:0"}}),
+            )
+            .await
+            .unwrap();
+        let result: InitializeResult = serde_json::from_value(initialized).unwrap();
+        assert_eq!(result.principal.as_ref(), Some(caller.principal()));
+        assert_eq!(result.tenant.as_ref(), Some(caller.tenant()));
+        assert_eq!(result.via.unwrap().as_str(), "edge");
+        assert!(result.capabilities.tool_lock.is_some());
+        // An edge user never runs shell commands on the Runtime host. The
+        // gateway names the user's own folder inside the root (I3).
+        let folder = std::path::Path::new(&root).join("user-1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let made = conn
+            .request(methods::SESSION_NEW, json!({"cwd": folder}))
+            .await
+            .unwrap();
+        let shell = conn
+            .request(methods::SESSION_SHELL, json!({"session": made, "command": "id"}))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(shell, loop_wire::RpcError::Remote { code, .. }
+                if code == loop_protocol::rpc::error_codes::FORBIDDEN),
+            "{shell:?}"
+        );
+        conn.close();
+
+        // The ordinary WebSocket is the local user via the token.
+        let transport = loop_wire::socket::websocket_connect(&user_url, runtime_token.trim())
+            .await
+            .unwrap();
+        let (conn, mut incoming) = Connection::new(transport);
+        let resolver = conn.clone();
+        tokio::spawn(async move {
+            while let Some(message) = incoming.recv().await {
+                if let Incoming::Response { id, result } = message {
+                    resolver.resolve(id, result).await;
+                }
+            }
+            resolver.fail_pending().await;
+        });
+        let initialized = conn
+            .request(
+                methods::INITIALIZE,
+                json!({"protocol_version": 1, "client_info": {"name": "ws", "version": "0"}}),
+            )
+            .await
+            .unwrap();
+        let result: InitializeResult = serde_json::from_value(initialized).unwrap();
+        assert_eq!(result.principal, Some(loop_wire::local_principal()));
+        assert_eq!(result.tenant, Some(Tenant::local()));
+        assert_eq!(result.via.unwrap().as_str(), "token");
+        conn.close();
+        serve.stop().await;
+    })
+    .await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn seatbelt_cannot_read_the_running_websocket_listeners_token() {
+    bounded(async {
+        use loop_agent::harness::sandbox::seatbelt::SeatbeltSandboxFactory;
+        use loop_agent::harness::types::ShellExecOptions;
+        use loop_agent::harness::{SandboxConfig, SandboxFactory};
+        let fx = Fixture::new();
+        let serve = fx.serve_with(&["--listen", "127.0.0.1:0"]).await;
+        let token_file = fx.agent.join("run/runtime.token");
+        let token = std::fs::read_to_string(&token_file).unwrap();
+        let sandbox = SeatbeltSandboxFactory
+            .create(SandboxConfig {
+                workdir: fx.work.clone(),
+                options: json!({"homeDir":fx.home,"agentDir":fx.agent,"allowWrite":[fx.agent]}),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        sandbox.start().await.unwrap();
+        let command = format!(
+            "cat '{}'",
+            token_file.display().to_string().replace('\'', "'\\''")
+        );
+        let result = sandbox
+            .env()
+            .exec(
+                &command,
+                ShellExecOptions {
+                    timeout_ms: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_ne!(result.exit_code, 0, "Seatbelt allowed reading the token");
+        assert!(!result.stdout.contains(token.trim()));
+        sandbox.stop().await.unwrap();
+        serve.stop().await;
+    })
+    .await;
 }
 
 // ---- fake model -------------------------------------------------------------
@@ -202,6 +447,20 @@ fn model(request: &RecordedRequest, gate: &Gate) -> FakeResponse {
                 if text.contains(tag) && !rendezvous(me) {
                     return text_reply("reply serial");
                 }
+            }
+            if text.contains("STREAM-BASH") {
+                let call = json!({"index":0,"id":"call-stream","type":"function",
+                    "function":{"name":"bash","arguments":json!({
+                        "command": "for i in $(seq 1 400); do echo line $i; done"
+                    }).to_string()}});
+                return FakeResponse::new(
+                    200,
+                    "text/event-stream",
+                    sse(&[
+                        json!({"index":0,"delta":{"role":"assistant","tool_calls":[call]},"finish_reason":null}),
+                        json!({"index":0,"delta":{},"finish_reason":"tool_calls"}),
+                    ]),
+                );
             }
             if text.contains("NEEDS-APPROVAL") {
                 if text.contains("GATED") {
@@ -349,7 +608,12 @@ impl Fixture {
         SqliteEventLog::open(&self.agent)
             .await
             .unwrap()
-            .read_runtime_after(0)
+            .read_runtime_after(
+                loop_runtime::log::Scope::System(
+                    &loop_runtime::log::SystemScope::for_runtime_startup(),
+                ),
+                0,
+            )
             .await
             .unwrap()
     }
@@ -508,6 +772,56 @@ async fn session_updates(
     seen
 }
 
+/// A wire client never sees progress for a bash call after its completed
+/// update, so a Surface cannot show the finished call as running again.
+#[tokio::test]
+async fn no_tool_update_reaches_a_client_after_the_call_completed() {
+    bounded(async {
+        let fx = Fixture::new();
+        // Bash runs without an approval in this test.
+        std::fs::write(
+            fx.agent.join("settings.json"),
+            json!({"defaultProvider":"fake","defaultModel":"fake-model",
+                "toolPermissions":{"bash":"allow"}})
+            .to_string(),
+        )
+        .unwrap();
+        let serve = fx.serve().await;
+        let client = fx.client().await;
+        let mut updates = client.subscribe();
+        let session = client
+            .new_session(SessionSpec {
+                cwd: Some(fx.work.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let turn = client
+            .prompt(&session, vec![ContentBlock::text("STREAM-BASH")])
+            .await
+            .unwrap();
+        assert!(matches!(turn.outcome().await, TurnOutcome::Completed(_)));
+        let latest = client.attach(&session, 0).await.unwrap().latest_seq;
+        let seen = session_updates(&mut updates, &session, latest).await;
+        let mut completed = false;
+        for envelope in &seen {
+            if let SessionUpdate::ToolCallUpdate(update) = &envelope.update {
+                if update.id.as_str() != "call-stream" {
+                    continue;
+                }
+                assert!(!completed, "an update after the completed one: {update:?}");
+                completed = matches!(
+                    update.status,
+                    Some(loop_protocol::ToolCallStatus::Completed)
+                );
+            }
+        }
+        assert!(completed, "the bash call never completed: {seen:?}");
+        serve.stop().await;
+    })
+    .await
+}
+
 #[tokio::test]
 async fn reattach_from_a_saved_cursor_replays_exactly_what_was_missed() {
     bounded(async {
@@ -645,7 +959,8 @@ async fn kill_9_mid_turn_then_restart_ends_the_turn_uncertain_and_the_session_wo
             .expect("loop session attach did not notice the lost Runtime")
             .unwrap();
         assert!(!status.success(), "{}", surface.output());
-        assert!(surface.output().contains("Lost contact with Runtime"));
+        // The reader tasks can still hold the last bytes after the exit.
+        surface.wait_text("Lost contact with Runtime").await;
         drop(serve);
 
         let serve = fx.serve().await;
@@ -1118,6 +1433,162 @@ async fn closing_a_parent_with_a_running_subagent_needs_force_and_cascades() {
         assert_eq!(client.status().await.unwrap().loaded, 0);
         drop(client);
         parent.finish().await;
+        serve.stop().await;
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_daemon_serves_workspace_admin_and_host_only_methods_on_its_socket() {
+    bounded(async {
+        use loop_protocol::admin::{DefaultsParams, DefaultsPatch, ReloadParams};
+        use loop_wire::RuntimeAdmin;
+        let fx = Fixture::new();
+        let serve = fx.serve().await;
+        let client = fx.client().await;
+        let offered = client.capabilities();
+        assert!(offered.workspace_reload && offered.workspace_skills && offered.workspace_trust);
+        assert!(offered.permission_mode && offered.session_sandbox);
+        // The 0600 Unix socket is host-local: host-only methods are offered.
+        assert!(offered.host_defaults);
+        // The usage history is the `usage` feature's: without it the daemon does
+        // not offer it, even host-locally.
+        assert_eq!(offered.host_usage, cfg!(feature = "usage"));
+
+        let session = client
+            .new_session(loop_protocol::SessionSpec {
+                cwd: Some(fx.work.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let workspace_id = client
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|s| s.r#ref.key == session.key)
+            .and_then(|s| s.summary.workspace_id)
+            .expect("the listing names the workspace");
+        let reloaded = client
+            .reload(ReloadParams {
+                workspace_id: workspace_id.clone(),
+                expected_revision: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(reloaded.revision, 1);
+        assert_eq!(reloaded.pending_sessions, 0);
+        assert!(offered.runtime_sessions);
+        let panel = client.sessions().await.unwrap();
+        assert_eq!(panel.totals.sessions, 1);
+        assert_eq!(panel.sessions[0].workspace_id, workspace_id);
+
+        let saved = client
+            .defaults(DefaultsParams {
+                patch: Some(DefaultsPatch {
+                    response_header_timeout_ms: Some(45_000),
+                    ..DefaultsPatch::default()
+                }),
+                ..DefaultsParams::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.response_header_timeout_ms, Some(45_000));
+        let settings = std::fs::read_to_string(fx.agent.join("settings.json")).unwrap();
+        assert!(settings.contains("45000"), "{settings}");
+        #[cfg(feature = "usage")]
+        {
+            let usage = client
+                .usage(loop_protocol::admin::UsageParams::default())
+                .await
+                .unwrap();
+            assert!(usage.next_cursor.is_none());
+        }
+        serve.stop().await;
+    })
+    .await
+}
+
+/// `/login` and `/logout` in a TUI attached to the daemon call
+/// `runtime/providers` through the same client as here.
+#[tokio::test]
+async fn the_daemon_saves_lists_and_removes_provider_keys_for_new_sessions() {
+    bounded(async {
+        use loop_protocol::host::{HostAction, ProvidersParams, ProvidersResult};
+        use loop_wire::RuntimeAdmin;
+        let fx = Fixture::new();
+        let serve = fx.serve().await;
+        let client = fx.client().await;
+        assert!(client.capabilities().host_providers);
+
+        let login = loop_cli::config::ProviderLoginRequest::Custom {
+            name: "Gateway".into(),
+            base_url: format!("{}/v1", fx.model.base_url()),
+            api_key: Some("k-gateway".into()),
+            models: None,
+        };
+        let saved = client
+            .providers(ProvidersParams {
+                action: HostAction::Connect,
+                provider: None,
+                login: Some(serde_json::to_value(&login).unwrap()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.providers[0].id, "gateway");
+        assert_eq!(saved.providers[0].model_count, Some(1));
+        let list = || ProvidersParams {
+            action: HostAction::List,
+            provider: None,
+            login: None,
+        };
+        let connected = |listed: &ProvidersResult| {
+            listed
+                .providers
+                .iter()
+                .any(|p| p.id == "gateway" && p.connected)
+        };
+        assert!(connected(&client.providers(list()).await.unwrap()));
+
+        // A Session started afterwards, without a restart, sends the key.
+        let session = client
+            .new_session(SessionSpec {
+                cwd: Some(fx.work.clone()),
+                options: Some(loop_protocol::SessionOptions {
+                    provider: Some("gateway".into()),
+                    model: Some("fake-model".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let turn = client
+            .prompt(&session, vec![ContentBlock::text("say hi")])
+            .await
+            .unwrap();
+        assert!(matches!(turn.outcome().await, TurnOutcome::Completed(_)));
+        let chat = fx
+            .model
+            .requests()
+            .into_iter()
+            .rfind(|r| r.path == "/v1/chat/completions")
+            .unwrap();
+        assert_eq!(chat.header("authorization"), Some("Bearer k-gateway"));
+
+        let removed = client
+            .providers(ProvidersParams {
+                action: HostAction::Disconnect,
+                provider: Some("gateway".into()),
+                login: None,
+            })
+            .await
+            .unwrap();
+        assert!(!removed.providers[0].connected);
+        assert!(!connected(&client.providers(list()).await.unwrap()));
+        let auth = std::fs::read_to_string(fx.agent.join("auth.json")).unwrap();
+        assert!(!auth.contains("k-gateway"));
         serve.stop().await;
     })
     .await

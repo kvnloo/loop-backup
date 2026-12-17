@@ -75,6 +75,17 @@ pub enum Origin {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionUpdate {
+    /// Replace the transcript with an immutable branch view.
+    BranchReset {
+        /// The Session revision after the branch change.
+        revision: u64,
+        /// Committed transcript revision.
+        branch_revision: u64,
+        /// Immutable transcript view id; expires explicitly.
+        view_id: String,
+        /// Why the transcript was replaced.
+        reason: String,
+    },
     /// A turn began.
     TurnStarted {
         /// Turn id.
@@ -107,6 +118,17 @@ pub enum SessionUpdate {
         message_id: MessageId,
         /// Content to append.
         content: ContentBlock,
+    },
+    /// The model has started writing a tool call; its input is still
+    /// arriving. A `ToolCall` with the same id follows if the call completes.
+    /// Readers may ignore this.
+    ToolCallPreparing {
+        /// Tool call id.
+        id: ToolCallId,
+        /// The tool's own name.
+        name: String,
+        /// What kind of action the tool performs.
+        kind: ToolKind,
     },
     /// A tool call began.
     ToolCall(ToolCall),
@@ -148,9 +170,80 @@ pub enum SessionUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ErrorInfo>,
     },
+    /// The Session's metadata or public config changed. Replaces the
+    /// previous metadata and config view; the transcript is unchanged.
+    ConfigChanged(ConfigChanged),
+    /// Ordered workflow progress, including its final result.
+    WorkflowProgress(crate::session_services::WorkflowProgress),
     /// An update with a `type` this reader does not know. The raw JSON is kept.
     #[serde(untagged)]
     Unknown(Value),
+}
+
+/// A Session's complete public config after a change (`config_changed`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ConfigChanged {
+    /// The Session revision.
+    pub revision: u64,
+    /// Session metadata.
+    #[serde(default)]
+    pub metadata: SessionMetadata,
+    /// The selected config: what the next turn uses.
+    #[serde(default)]
+    pub config: SessionConfig,
+    /// The config the current turn runs with; equals `config` unless
+    /// `pending`.
+    #[serde(default)]
+    pub effective: SessionConfig,
+    /// Part of `config` waits for the running turn to end.
+    #[serde(default)]
+    pub pending: bool,
+    /// The turn after which `config` takes effect, while `pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_after_turn: Option<TurnId>,
+    /// Revision of the workspace definitions the Session uses.
+    #[serde(default)]
+    pub workspace_revision: u64,
+}
+
+/// Session metadata carried by [`ConfigChanged`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct SessionMetadata {
+    /// Display name, when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// A Session's public config. Absent fields are not offered by the backend
+/// or not known yet. Never holds secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct SessionConfig {
+    /// Skills activated in this Session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_skills: Vec<String>,
+    /// Model id, as `session/models` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort id, as `session/efforts` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Backend mode id, as `session/modes` names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// The Session's response-timeout override in ms (`session/ttfb`);
+    /// absent inherits the default, 0 waits indefinitely.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_timeout_ms: Option<u64>,
+    /// The sandbox chosen for the Session: `off`, or `local` followed by
+    /// its isolation and runtime when set (`local/full/krun`). Absent uses
+    /// the workspace default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
 }
 
 /// Who wrote a message.

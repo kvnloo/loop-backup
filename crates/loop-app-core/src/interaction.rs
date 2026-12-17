@@ -41,13 +41,26 @@ pub struct PendingInteraction {
 #[derive(Clone)]
 pub struct InteractionQueue {
     tx: mpsc::UnboundedSender<PendingInteraction>,
+    detach_preserves: bool,
 }
 
 impl InteractionQueue {
+    /// A remote Surface detaches when its reply is dropped; leave approval parked.
+    pub fn new_detaching() -> (Self, mpsc::UnboundedReceiver<PendingInteraction>) {
+        let (mut queue, rx) = Self::new();
+        queue.detach_preserves = true;
+        (queue, rx)
+    }
     /// A queue and the receiver the surface drains.
     pub fn new() -> (Self, mpsc::UnboundedReceiver<PendingInteraction>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        (
+            Self {
+                tx,
+                detach_preserves: false,
+            },
+            rx,
+        )
     }
 }
 
@@ -60,11 +73,18 @@ impl HostServices for InteractionQueue {
             .send(PendingInteraction { request, respond })
             .is_err()
         {
+            if self.detach_preserves {
+                return std::future::pending().await;
+            }
             return InteractionOutcome::Rejected {
                 reason: "no surface is attached to answer".into(),
             };
         }
-        answer.await.unwrap_or(InteractionOutcome::Cancelled)
+        match answer.await {
+            Ok(outcome) => outcome,
+            Err(_) if self.detach_preserves => std::future::pending().await,
+            Err(_) => InteractionOutcome::Cancelled,
+        }
     }
 }
 
@@ -173,17 +193,17 @@ impl ApprovalReply {
 
     /// Label for the "accept" row.
     pub fn accept_label(&self) -> String {
-        label(&self.accept, "Accept (not offered)")
+        label(self.accept.as_ref(), "Accept (not offered)")
     }
 
     /// Label for the "reject" row.
     pub fn reject_label(&self) -> String {
-        label(&self.reject, "Reject")
+        label(self.reject.as_ref(), "Reject")
     }
 
     /// Label for the "accept for this session" row.
     pub fn accept_session_label(&self) -> String {
-        label(&self.accept_session, "Accept always (not offered)")
+        label(self.accept_session.as_ref(), "Accept always (not offered)")
     }
 
     /// Send the user's decision. A choice the backend did not offer cancels
@@ -205,9 +225,8 @@ impl ApprovalReply {
     }
 }
 
-fn label(option: &Option<PermissionOption>, missing: &str) -> String {
+fn label(option: Option<&PermissionOption>, missing: &str) -> String {
     option
-        .as_ref()
         .map(|o| o.label.clone())
         .unwrap_or_else(|| missing.to_owned())
 }
@@ -301,6 +320,32 @@ mod tests {
             native_decision(asking.await.unwrap()),
             ApprovalDecision::Accept
         );
+    }
+
+    #[tokio::test]
+    async fn detaching_queue_never_answers_when_the_reply_or_surface_is_dropped() {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            use std::future::Future;
+            let (queue, mut rx) = InteractionQueue::new_detaching();
+            let request =
+                native_permission_request(ApprovalKind::Bash, "bash", "x".into(), String::new());
+            let waiting = queue.interact(request);
+            tokio::pin!(waiting);
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(rx.recv().await.unwrap());
+            drop(rx);
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -1,13 +1,19 @@
 //! `toolPermissions` rules: pattern parsing and matching, and bash command
 //! splitting.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::Value;
 
+use super::paths::{Got, PathFacts};
+use super::policy::{resolve, Resolved};
 use super::Call;
 use crate::hooks_load::glob_match;
+pub use loop_agent::harness::tools::shell::split_command;
+pub use loop_agent::harness::tools::shell::unreadable;
+use loop_agent::harness::tools::shell::{parse, Simple};
 
 /// Per-tool default from `~/.loop/agent/settings.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,14 +99,24 @@ fn subject(tool: &str, args: &Value) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Whether `rules` has a path pattern rule: a `tool(pattern)` key whose
+/// tool part names `read`, `write`, `edit` or a search tool.
+pub fn has_path_rules(rules: &BTreeMap<String, ToolPermission>) -> bool {
+    rules.keys().any(|key| match split_key(key) {
+        (tool, Some(_)) => ["read", "write", "edit", "grep", "glob", "ls"]
+            .iter()
+            .any(|name| glob_match(tool, name)),
+        _ => false,
+    })
+}
+
 /// Loop's read-only search tools, whose patterns match a path.
 fn is_search(tool: &str) -> bool {
     matches!(tool, "grep" | "glob" | "ls")
 }
 
 /// Whether a search tool (`grep`, `glob`, `ls`) may show or read the file
-/// at `path`: not when a `read` rule, or the tool's own rule, denies that
-/// path. The search root is checked separately, as the call's subject.
+/// at `path`, when the cwd is the workspace. See [`search_may_show_in`].
 pub fn search_may_show(
     rules: &BTreeMap<String, ToolPermission>,
     tool: &str,
@@ -108,54 +124,55 @@ pub fn search_may_show(
     workspace: &Path,
     home: Option<&Path>,
 ) -> bool {
-    // Inside the workspace, relative patterns such as `secret/*` match the
-    // relative path; `path_matches` also tries it joined to the workspace.
-    let subject = path.strip_prefix(workspace).unwrap_or(path);
-    let args = serde_json::json!({ "path": subject.to_string_lossy() });
+    search_may_show_in(rules, tool, path, workspace, workspace, &[], home)
+}
+
+/// Whether a search tool (`grep`, `glob`, `ls`) may show or read the file
+/// at `path`: not when a `read` rule, or the tool's own rule, denies that
+/// path. The rules see the path as the walk built it and the file it names
+/// (`PathForms`), so a symlink or `..` into a denied tree is hidden too.
+/// Relative patterns match against `cwd`, `workspace` and `bases`
+/// ([`Call::rule_bases`]). The search root is checked separately, as the
+/// call's subject. Paths resolve on the Runtime host.
+pub fn search_may_show_in(
+    rules: &BTreeMap<String, ToolPermission>,
+    tool: &str,
+    path: &Path,
+    workspace: &Path,
+    cwd: &Path,
+    bases: &[PathBuf],
+    home: Option<&Path>,
+) -> bool {
+    let paths = PathFacts::runtime_host();
+    search_may_show_with(&paths, rules, tool, path, workspace, cwd, bases, home)
+}
+
+/// [`search_may_show_in`] with path facts from `paths` (for example
+/// inside [`super::GatePaths::run`]).
+#[allow(clippy::too_many_arguments)]
+pub fn search_may_show_with(
+    paths: &PathFacts,
+    rules: &BTreeMap<String, ToolPermission>,
+    tool: &str,
+    path: &Path,
+    workspace: &Path,
+    cwd: &Path,
+    bases: &[PathBuf],
+    home: Option<&Path>,
+) -> bool {
+    let args = serde_json::json!({ "path": path.to_string_lossy() });
+    // Both tools share one resolution of the path.
+    let forms = OnceCell::new();
     ["read", tool].iter().all(|tool| {
         let call = Call {
             home: home.map(Path::to_path_buf),
+            cwd: cwd.to_path_buf(),
+            rule_bases: bases.to_vec(),
+            paths: paths.clone(),
             ..Call::new(tool, args.clone(), workspace)
         };
-        rule_for(rules, &call).permission != ToolPermission::Deny
+        rule_with(rules, &call, &forms).permission != ToolPermission::Deny
     })
-}
-
-/// The parts of a shell command, split at `;`, `&&`, `||`, `|`, `&` and
-/// newlines outside quotes. `None` when it substitutes commands (`$(…)`,
-/// backticks, `<(…)`) or has unbalanced quotes.
-pub fn split_command(command: &str) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let (mut single, mut double) = (false, false);
-    let mut chars = command.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '`' if !single => return None,
-            '$' | '<' | '>' if !single && chars.peek() == Some(&'(') => return None,
-            ';' | '\n' | '&' | '|' if !single && !double => {
-                if matches!(chars.peek(), Some('&' | '|')) {
-                    chars.next();
-                }
-                parts.push(std::mem::take(&mut current));
-                continue;
-            }
-            _ => {}
-        }
-        current.push(c);
-    }
-    if single || double {
-        return None;
-    }
-    parts.push(current);
-    let parts: Vec<String> = parts
-        .into_iter()
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty())
-        .collect();
-    (!parts.is_empty()).then_some(parts)
 }
 
 /// Commands `read-only` runs: they print what they read and change nothing
@@ -178,48 +195,48 @@ const READ_ONLY_GIT: &[&str] = &[
 ];
 
 /// Whether every part of `command` only reads: a command from
-/// [`READ_ONLY_COMMANDS`] or a read-only `git` subcommand, with no output
+/// `READ_ONLY_COMMANDS` or a read-only `git` subcommand, with no output
 /// redirect, command substitution or variable assignment.
 pub fn read_only_command(command: &str) -> bool {
-    split_command(command).is_some_and(|parts| {
-        parts
-            .iter()
-            .all(|part| words(part).is_some_and(|w| read_only_part(&w)))
-    })
+    // Only a command the reader models ([`parse`]); an unreadable one can
+    // run anything.
+    parse(command).is_ok_and(|commands| commands.iter().all(read_only_simple))
 }
 
-/// The words of one command part, with quotes removed. `None` when it
-/// redirects output (an unquoted `>`).
-fn words(part: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let (mut single, mut double, mut started) = (false, false, false);
-    let mut chars = part.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' if !double => {
-                single = !single;
-                started = true;
-            }
-            '"' if !single => {
-                double = !double;
-                started = true;
-            }
-            '\\' if !single => current.extend(chars.next()),
-            '>' if !single && !double => return None,
-            c if c.is_whitespace() && !single && !double => {
-                if started || !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-                started = false;
-            }
-            c => current.push(c),
-        }
+/// Programs whose options can write or run programs. An argument the shell
+/// can change (a variable or a glob) could become such an option, so with
+/// one they are not read-only.
+const OPTION_SENSITIVE: &[&str] = &["find", "sort", "file", "rg", "tree", "uniq", "git"];
+
+/// Whether one simple command only reads.
+fn read_only_simple(simple: &Simple) -> bool {
+    if simple.writes() {
+        return false;
     }
-    if started || !current.is_empty() {
-        words.push(current);
+    let changes = simple.dynamic.iter().skip(1).any(|&d| d);
+    if changes && OPTION_SENSITIVE.contains(&simple.program()) {
+        return false;
     }
-    Some(words)
+    read_only_part(&simple.words)
+}
+
+/// One simple command as the shell runs it: quotes and escapes removed
+/// and words joined with single spaces, so `r\m` and `r'm'` read as `rm`.
+/// Deny and ask patterns match this as well as the part as written.
+fn normalise(simple: &Simple) -> String {
+    simple.words.join(" ")
+}
+
+/// [`normalise`] with the program reduced to its last path part and
+/// lower-cased: `/usr/bin/touch` and `TOUCH` read as `touch` (S4 §7). A
+/// disk that ignores case runs `TOUCH` as `touch`.
+fn normalise_program(simple: &Simple) -> String {
+    let mut words = simple.words.clone();
+    if let Some(program) = words.first_mut() {
+        let base = program.rsplit('/').next().unwrap_or(program);
+        *program = base.to_lowercase();
+    }
+    words.join(" ")
 }
 
 fn read_only_part(words: &[String]) -> bool {
@@ -239,7 +256,9 @@ fn read_only_part(words: &[String]) -> bool {
             let Some((sub, rest)) = args.split_first() else {
                 return false;
             };
-            if !READ_ONLY_GIT.contains(&sub.as_str()) || has(&["--output"]) {
+            // `--output` writes a file; `--ext-diff` runs a configured
+            // program.
+            if !READ_ONLY_GIT.contains(&sub.as_str()) || has(&["--output", "--ext-diff"]) {
                 return false;
             }
             // `git branch NAME` creates a branch; only listing is a read.
@@ -279,33 +298,387 @@ fn read_only_part(words: &[String]) -> bool {
         // `file -C` compiles a magic file.
         "file" => !has(&["-C", "--compile"]),
         "rg" => !has(&["--pre", "--hostname-bin"]),
-        "tree" => !has(&["-o"]),
+        // `-o FILE` writes FILE, also inside a cluster such as `-ao`.
+        "tree" => !args.iter().any(|a| {
+            a.starts_with("--o") || (a.starts_with('-') && !a.starts_with("--") && a.contains('o'))
+        }),
         // `uniq IN OUT` writes OUT.
         "uniq" => positional() <= 1,
         program => READ_ONLY_COMMANDS.contains(&program),
     }
 }
 
-/// Whether a path pattern matches `path` as written, with `~` expanded to
-/// `home`, or as an absolute path under `workspace`.
-fn path_matches(pattern: &str, path: &str, workspace: &Path, home: Option<&Path>) -> bool {
-    let expand = |p: &str| match (p.strip_prefix("~/"), home) {
+/// `p` with a leading `~/` replaced by `home`.
+fn expand_home(p: &str, home: Option<&Path>) -> String {
+    match (p.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
         _ => p.to_owned(),
+    }
+}
+
+/// `path` with `.` parts removed and each `..` taking off the part before
+/// it, without looking at the filesystem.
+fn normalise_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(part);
+                }
+            }
+            part => out.push(part),
+        }
+    }
+    out
+}
+
+/// The names of one path that path patterns are matched against.
+///
+/// A rule's pattern names files, but a call can reach a file through a
+/// symlink or a `..`. So the path is matched as written and also as the
+/// file it names: lexically normalised, and resolved through symlinks
+/// (from the path as written, as the kernel does, and from the normalised
+/// path). A `deny` or `ask` pattern applies when it matches any of them;
+/// an `allow` pattern only when it matches the path as written and every
+/// resolved name.
+#[derive(Debug)]
+pub(crate) struct PathForms {
+    /// The path as written (`~` expanded) and its absolute form.
+    written: Names,
+    /// Each other name of the file. `None` when the path cannot be resolved
+    /// (a symlink loop): deny and ask then apply, allow does not.
+    resolved: Option<Vec<Names>>,
+    /// Names only `deny` and `ask` see: the tools do not expand `~`, so
+    /// `~/x` also names `cwd/~/x`.
+    literal: Vec<Names>,
+    /// Some form could not be worked out (an unknown fact, a `~` with an
+    /// unknown home): every deny and ask rule applies, no allow rule does.
+    unknown: bool,
+}
+
+/// One name of a path, absolute and relative.
+#[derive(Debug, Default)]
+struct Names {
+    /// The absolute form and the forms relative to the cwd (as written and
+    /// resolved). Every rule sees these.
+    strict: Vec<String>,
+    /// `strict` and the forms relative to the workspace (the git root),
+    /// which only `deny` and `ask` see: a relative `allow` pattern is
+    /// relative to the cwd alone.
+    all: Vec<String>,
+}
+
+impl Names {
+    fn push(&mut self, name: String) {
+        self.strict.push(name.clone());
+        self.all.push(name);
+    }
+}
+
+impl PathForms {
+    pub(crate) fn new(path: &str, call: &Call) -> Self {
+        let cwd = call.cwd.as_path();
+        let home = call.home.as_deref();
+        let paths = &call.paths;
+        // A form that `resolve` could not work out leaves a name out; then
+        // the rules that name it must still apply (fail closed).
+        let unknown = std::cell::Cell::new(path.starts_with('~') && !paths.lookup().home_known());
+        let known = |resolved: Resolved| match resolved {
+            Resolved::Path(path) => Some(path),
+            Resolved::Gone => None,
+            Resolved::Unknown => {
+                unknown.set(true);
+                None
+            }
+        };
+        let expanded = expand_home(path, home);
+        let joined = cwd.join(&expanded);
+        // Components drop `.` parts, so `.` is the cwd itself.
+        let absolute: PathBuf = joined.components().collect();
+        let real_cwd = known(resolve(paths, cwd));
+        // Bases only `deny` and `ask` see, each as given and resolved.
+        let loose: Vec<PathBuf> = std::iter::once(&call.workspace)
+            .chain(&call.rule_bases)
+            .flat_map(|base| std::iter::once(base.clone()).chain(known(resolve(paths, base))))
+            .collect();
+        let relative = |p: &Path, base: &Path| {
+            p.strip_prefix(base)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map(|rel| rel.to_string_lossy().into_owned())
+        };
+        let names = |p: &Path| {
+            let mut names = Names::default();
+            names.push(p.to_string_lossy().into_owned());
+            for base in std::iter::once(cwd).chain(real_cwd.as_deref()) {
+                names.strict.extend(relative(p, base));
+            }
+            names.all = names.strict.clone();
+            for base in &loose {
+                names.all.extend(relative(p, base));
+            }
+            names.all.dedup();
+            names
+        };
+        let mut written = names(&absolute);
+        written.push(expanded);
+        let lexical = normalise_path(&joined);
+        let resolved = known(resolve(paths, &lexical)).map(|real| {
+            let mut groups = vec![names(&lexical), names(&real)];
+            // `resolve` refuses `..` below a missing part; the kernel would
+            // not open such a path either. With no `..` in the path, this
+            // is the same file as `real`.
+            if lexical != absolute {
+                if let Some(kernel) = known(resolve(paths, &joined)) {
+                    if kernel != real {
+                        groups.push(names(&kernel));
+                    }
+                }
+            }
+            groups
+        });
+        let mut literal = Vec::new();
+        if path.starts_with('~') && home.is_some() {
+            let opened = normalise_path(&cwd.join(path));
+            literal.extend(known(resolve(paths, &opened)).map(|real| names(&real)));
+            literal.push(names(&opened));
+        }
+        Self {
+            written,
+            resolved,
+            literal,
+            unknown: unknown.get(),
+        }
+    }
+
+    /// Whether a rule of `permission` applies to this path. `patterns` are
+    /// its forms for `deny` and `ask` ([`pattern_forms`]), `allow` its
+    /// forms for `allow` ([`allow_pattern_forms`]).
+    fn hit(&self, patterns: &[String], allow: &[String], permission: ToolPermission) -> bool {
+        let any = |patterns: &[String], names: &[String]| {
+            names
+                .iter()
+                .any(|name| patterns.iter().any(|p| glob_match(p, name)))
+        };
+        if permission == ToolPermission::Allow {
+            return !self.unknown
+                && any(allow, &self.written.strict)
+                && self
+                    .resolved
+                    .as_ref()
+                    .is_some_and(|groups| groups.iter().all(|g| any(allow, &g.strict)));
+        }
+        let Some(groups) = self.resolved.as_ref().filter(|_| !self.unknown) else {
+            return true;
+        };
+        std::iter::once(&self.written)
+            .chain(groups)
+            .chain(&self.literal)
+            .any(|g| any(patterns, &g.all))
+    }
+}
+
+/// A `deny` or `ask` path pattern as written (`~` expanded) and, when its
+/// fixed directory part is absolute, with that part resolved through
+/// symlinks, so that `/var/x/*` also names `/private/var/x/*` and a home
+/// behind a link still matches. Resolving can only widen a deny. `None`
+/// when the pattern cannot be compared (its prefix has an unknown fact, or
+/// `~` names an unknown home): the rule then counts as matching.
+fn pattern_forms(pattern: &str, home: Option<&Path>, paths: &PathFacts) -> Option<Vec<String>> {
+    if pattern.starts_with('~') && !paths.lookup().home_known() {
+        return None;
+    }
+    let pattern = expand_home(pattern, home);
+    let mut forms = vec![pattern.clone()];
+    let (prefix, rest) = match pattern.find(['*', '?']) {
+        None => (pattern.as_str(), ""),
+        Some(cut) => match pattern[..cut].rfind(['/', '\\']) {
+            Some(end) => pattern.split_at(end),
+            None => return Some(forms),
+        },
     };
-    let pattern = expand(pattern);
-    let path = expand(path);
-    // Components drop `.` parts, so `.` is the workspace itself.
-    let absolute: PathBuf = workspace.join(&path).components().collect();
-    let absolute = absolute.to_string_lossy().into_owned();
-    glob_match(&pattern, &path) || glob_match(&pattern, &absolute)
+    if !Path::new(prefix).is_absolute() {
+        return Some(forms);
+    }
+    match resolve(paths, &normalise_path(Path::new(prefix))) {
+        Resolved::Path(real) => {
+            let real = format!("{}{rest}", real.display());
+            if real != pattern {
+                forms.push(real);
+            }
+        }
+        Resolved::Gone => {}
+        Resolved::Unknown => return None,
+    }
+    Some(forms)
+}
+
+/// An `allow` path pattern as written (`~` expanded), and with links in
+/// its prefix resolved only where the user could not have made them:
+///
+/// - a leading workspace, cwd or home directory is replaced by its resolved
+///   path;
+/// - an absolute pattern follows links through directories that root owns
+///   and nobody else may write (`/tmp` to `/private/tmp` on macOS), and
+///   stops at the first other directory ([`system_prefix`]).
+///
+/// No other link is followed: a link inside an allowed directory must not
+/// allow what it points to.
+fn allow_pattern_forms(pattern: &str, call: &Call) -> Vec<String> {
+    if pattern.starts_with('~') && !call.paths.lookup().home_known() {
+        return Vec::new();
+    }
+    let home = call.home.as_deref();
+    let pattern = expand_home(pattern, home);
+    let mut forms = vec![pattern.clone()];
+    let mut add = |form: String| {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    };
+    let bases = [
+        Some(call.workspace.as_path()),
+        Some(call.cwd.as_path()),
+        home,
+    ];
+    for base in bases.into_iter().flatten() {
+        let Ok(rest) = Path::new(&pattern).strip_prefix(base) else {
+            continue;
+        };
+        let Some(real) = resolve(&call.paths, base)
+            .path()
+            .filter(|real| real != base)
+        else {
+            continue;
+        };
+        let rest = rest.to_string_lossy();
+        add(if rest.is_empty() {
+            real.to_string_lossy().into_owned()
+        } else {
+            real.join(&*rest).to_string_lossy().into_owned()
+        });
+    }
+    let fixed = match pattern.find(['*', '?']) {
+        None => pattern.as_str(),
+        Some(cut) => match pattern[..cut].rfind(['/', '\\']) {
+            Some(end) => &pattern[..end],
+            None => "",
+        },
+    };
+    if Path::new(fixed).is_absolute() {
+        let (real, used) = system_prefix(&call.paths, Path::new(fixed));
+        if real
+            != Path::new(fixed)
+                .components()
+                .take(used)
+                .collect::<PathBuf>()
+        {
+            let rest: PathBuf = Path::new(fixed).components().skip(used).collect();
+            let mut form = if rest.as_os_str().is_empty() {
+                real
+            } else {
+                real.join(rest)
+            }
+            .to_string_lossy()
+            .into_owned();
+            form.push_str(&pattern[fixed.len()..]);
+            add(form);
+        }
+    }
+    forms
+}
+
+/// The longest start of `path` that can be resolved through directories
+/// only root may change, resolved, and how many of `path`'s components it
+/// covers. A link is followed only when the directory that holds it is
+/// owned by root and writable by nobody else. An unknown fact stops the
+/// walk (fail closed: fewer allow forms).
+#[cfg(unix)]
+fn system_prefix(paths: &PathFacts, path: &Path) -> (PathBuf, usize) {
+    use loop_agent::harness::types::PathKind;
+    let lookup = paths.lookup();
+    // `dir` is built from resolved parts and parts that are not links, so
+    // `lstat` names the directory itself, as `stat` would.
+    let system_dir = |dir: &Path| {
+        matches!(lookup.lstat(dir), Got::Yes(m)
+            if m.kind == PathKind::Dir
+                && m.uid == Some(0)
+                && m.mode.is_some_and(|mode| mode & 0o022 == 0))
+    };
+    let mut real = PathBuf::new();
+    let mut used = 0;
+    for part in path.components() {
+        match part {
+            Component::RootDir | Component::Prefix(_) => real.push(part),
+            Component::Normal(name) if system_dir(&real) => {
+                let next = real.join(name);
+                let is_link = match lookup.lstat(&next) {
+                    Got::Yes(m) => m.kind == PathKind::Symlink,
+                    Got::No => false,
+                    Got::Unknown => break,
+                };
+                real = if is_link {
+                    match resolve(paths, &next) {
+                        Resolved::Path(target) => target,
+                        Resolved::Gone | Resolved::Unknown => break,
+                    }
+                } else {
+                    next
+                };
+            }
+            _ => break,
+        }
+        used += 1;
+    }
+    (real, used)
+}
+
+#[cfg(not(unix))]
+fn system_prefix(_paths: &PathFacts, _path: &Path) -> (PathBuf, usize) {
+    (PathBuf::new(), 0)
 }
 
 /// The `toolPermissions` rule for one call; tools with no rule are allowed.
+///
+/// A path pattern (`read`, `write`, `edit`, `grep`, `glob`, `ls`) sees the
+/// path as written and the file it names through symlinks and `..`
+/// (`PathForms`); only then does this look at the filesystem.
 pub fn rule_for(rules: &BTreeMap<String, ToolPermission>, call: &Call) -> Rule {
+    rule_with(rules, call, &OnceCell::new())
+}
+
+/// [`rule_for`], and the `toolPermissions` key that decided it (`bash`,
+/// `bash(touch*)`), when a key did; for decision records.
+pub fn rule_and_key(
+    rules: &BTreeMap<String, ToolPermission>,
+    call: &Call,
+) -> (Rule, Option<String>) {
+    rule_with_key(rules, call, &OnceCell::new())
+}
+
+/// [`rule_for`] with the call path's [`PathForms`] worked out at most once.
+fn rule_with(
+    rules: &BTreeMap<String, ToolPermission>,
+    call: &Call,
+    forms: &OnceCell<PathForms>,
+) -> Rule {
+    rule_with_key(rules, call, forms).0
+}
+
+/// [`rule_with`] and the deciding key.
+fn rule_with_key(
+    rules: &BTreeMap<String, ToolPermission>,
+    call: &Call,
+    forms: &OnceCell<PathForms>,
+) -> (Rule, Option<String>) {
     let tool = call.tool.as_str();
     let subject = subject(tool, &call.args);
     let mut specific: Option<ToolPermission> = None;
+    let mut specific_key: Option<&str> = None;
     let mut bash_allows = Vec::new();
     for (key, permission) in rules {
         let (tool_pattern, Some(pattern)) = split_key(key) else {
@@ -322,51 +695,81 @@ pub fn rule_for(rules: &BTreeMap<String, ToolPermission>, call: &Call) -> Rule {
                 bash_allows.push(pattern);
                 false
             } else {
-                match split_command(subject) {
-                    Some(parts) => parts.iter().any(|part| glob_match(pattern, part)),
-                    None => {
-                        glob_match(pattern, subject) || subject.contains(pattern.trim_matches('*'))
+                // Deny and ask also match the part with quotes and escapes
+                // removed; allow (above) matches only the part as written.
+                let matches = |simple: &Simple| {
+                    glob_match(pattern, &simple.raw)
+                        || glob_match(pattern, &normalise(simple))
+                        || glob_match(pattern, &normalise_program(simple))
+                };
+                match parse(subject) {
+                    Ok(commands) => commands.iter().any(matches),
+                    // An unreadable command cannot be shown not to match a
+                    // deny pattern, so the pattern applies (fail closed,
+                    // S4 §7). An ask pattern matches its text.
+                    Err(_) => {
+                        *permission == ToolPermission::Deny
+                            || glob_match(pattern, subject)
+                            || subject.contains(pattern.trim_matches('*'))
                     }
                 }
             }
         } else if matches!(tool, "read" | "write" | "edit") || is_search(tool) {
-            path_matches(pattern, subject, &call.workspace, call.home.as_deref())
+            let home = call.home.as_deref();
+            let forms = forms.get_or_init(|| PathForms::new(subject, call));
+            if *permission == ToolPermission::Allow {
+                forms.hit(&[], &allow_pattern_forms(pattern, call), *permission)
+            } else {
+                match pattern_forms(pattern, home, &call.paths) {
+                    Some(patterns) => forms.hit(&patterns, &[], *permission),
+                    // A deny or ask pattern that cannot be compared matches.
+                    None => true,
+                }
+            }
         } else {
             glob_match(pattern, subject)
         };
         if hit && specific.is_none_or(|s| permission.strictness() > s.strictness()) {
             specific = Some(*permission);
+            specific_key = Some(key);
         }
     }
     if specific.is_none() && !bash_allows.is_empty() {
-        let all_allowed = subject
-            .as_deref()
-            .and_then(split_command)
-            .is_some_and(|parts| {
-                parts
-                    .iter()
-                    .all(|part| bash_allows.iter().any(|pattern| glob_match(pattern, part)))
-            });
+        // An allow pattern never matches an unreadable command.
+        let all_allowed = subject.as_deref().map(parse).is_some_and(|parsed| {
+            parsed.is_ok_and(|commands| {
+                commands.iter().all(|simple| {
+                    bash_allows
+                        .iter()
+                        .any(|pattern| glob_match(pattern, &simple.raw))
+                })
+            })
+        });
         if all_allowed {
             specific = Some(ToolPermission::Allow);
+            // Several allow patterns can share the command; name the tool.
+            specific_key = Some("bash(…)");
         }
     }
     if let Some(permission) = specific {
-        return Rule {
+        let rule = Rule {
             permission,
             specific: true,
         };
+        return (rule, specific_key.map(str::to_owned));
     }
     if let Some(permission) = rules.get(tool) {
-        return Rule::plain(*permission);
+        return (Rule::plain(*permission), Some(tool.to_owned()));
     }
     // Plain glob keys such as `mcp__github__*`; the strictest match wins.
     let plain = rules
         .iter()
         .filter(|(key, _)| split_key(key).1.is_none() && key.contains('*') && glob_match(key, tool))
-        .map(|(_, p)| *p)
-        .max_by_key(|p| p.strictness());
-    Rule::plain(plain.unwrap_or(ToolPermission::Allow))
+        .max_by_key(|(_, p)| p.strictness());
+    match plain {
+        Some((key, permission)) => (Rule::plain(*permission), Some(key.clone())),
+        None => (Rule::plain(ToolPermission::Allow), None),
+    }
 }
 
 #[cfg(test)]
@@ -488,6 +891,37 @@ mod tests {
     }
 
     #[test]
+    fn deny_and_ask_patterns_see_through_quotes_and_escapes() {
+        let r = rules(&[("bash(rm *)", "deny"), ("bash(curl *)", "ask")]);
+        for cmd in [
+            "\\rm -rf x",
+            "r\\m -rf x",
+            "'rm' -rf x",
+            "\"r\"m -rf x",
+            "ls && \\rm -rf x",
+            "rm  -rf x",
+        ] {
+            assert_eq!(bash_rule(&r, cmd).permission, ToolPermission::Deny, "{cmd}");
+        }
+        // A program word with an escape is unreadable: with a deny pattern
+        // set, it is refused (fail closed); with only an ask pattern, the
+        // mode decides.
+        assert_eq!(bash_rule(&r, "c\\url x").permission, ToolPermission::Deny);
+        let ask = rules(&[("bash(curl *)", "ask")]);
+        assert_eq!(bash_rule(&ask, "curl x").permission, ToolPermission::Ask);
+        // Allow patterns are not widened by the normalisation.
+        let allow = rules(&[("bash(git status)", "allow"), ("bash", "ask")]);
+        assert_eq!(
+            bash_rule(&allow, "git status").permission,
+            ToolPermission::Allow
+        );
+        assert_eq!(
+            bash_rule(&allow, "'git' status").permission,
+            ToolPermission::Ask
+        );
+    }
+
+    #[test]
     fn deny_patterns_match_any_part_and_beat_allow() {
         let r = rules(&[("bash(git *)", "allow"), ("bash(rm -rf *)", "deny")]);
         assert_eq!(
@@ -593,6 +1027,299 @@ mod tests {
             !search_may_show(&plain, "grep", &notes, Path::new("/ws"), Some(home)),
             "denying read denies searching file contents too"
         );
+    }
+
+    /// A workspace reached through a link (`/var` on macOS is one), with a
+    /// link to a secret outside it.
+    #[cfg(unix)]
+    fn linked_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(real.join("ws/src")).unwrap();
+        std::fs::create_dir_all(real.join("home/.secret")).unwrap();
+        std::fs::write(real.join("home/.secret/key"), "k").unwrap();
+        std::fs::write(real.join("ws/src/a.rs"), "").unwrap();
+        std::os::unix::fs::symlink(real.join("ws"), real.join("ws-link")).unwrap();
+        std::os::unix::fs::symlink(real.join("home"), real.join("home-link")).unwrap();
+        std::os::unix::fs::symlink(real.join("home/.secret/key"), real.join("ws/src/key")).unwrap();
+        std::os::unix::fs::symlink(real.join("home/.secret"), real.join("ws/sec")).unwrap();
+        (dir, real.join("ws-link"), real)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_rules_see_through_links_and_dot_dot() {
+        let (_d, ws, real) = linked_tree();
+        // The rule names the home through a link; the calls reach the file
+        // by its real path, a file link, a directory link and `..`.
+        let r = rules(&[(
+            &format!("read({}/.secret/*)", real.join("home-link").display()),
+            "deny",
+        )]);
+        let home = real.join("home-link");
+        let permission = |path: &str| {
+            let call = Call {
+                home: Some(home.clone()),
+                ..Call::new("read", json!({ "path": path }), &ws)
+            };
+            rule_for(&r, &call).permission
+        };
+        let direct = real.join("home/.secret/key");
+        for path in [
+            direct.to_str().unwrap(),
+            "~/.secret/key",
+            "src/key",
+            "sec/key",
+            "../home/.secret/key",
+            "sec/../.secret/key",
+        ] {
+            assert_eq!(permission(path), ToolPermission::Deny, "{path}");
+        }
+        assert_eq!(permission("src/a.rs"), ToolPermission::Allow);
+        for path in ["src/key", "sec/key", "src/a.rs"] {
+            assert_eq!(
+                search_may_show(&r, "grep", &ws.join(path), &ws, Some(&home)),
+                path == "src/a.rs",
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_patterns_need_the_written_and_the_resolved_path() {
+        let (_d, ws, _real) = linked_tree();
+        let r = rules(&[("write(src/*)", "allow"), ("write", "ask")]);
+        let permission =
+            |path: &str| rule_for(&r, &Call::new("write", json!({ "path": path }), &ws)).permission;
+        // A workspace behind a link still matches relative allow patterns.
+        assert_eq!(permission("src/a.rs"), ToolPermission::Allow);
+        let absolute = ws.join("src/a.rs");
+        assert_eq!(
+            permission(absolute.to_str().unwrap()),
+            ToolPermission::Allow
+        );
+        // A link or `..` out of `src` is not widened into the allow.
+        assert_eq!(permission("src/key"), ToolPermission::Ask);
+        assert_eq!(permission("src/../outside.txt"), ToolPermission::Ask);
+        // An absolute allow pattern through the link matches the real path.
+        let r = rules(&[
+            (&format!("write({}/src/*)", ws.display()), "allow"),
+            ("write", "ask"),
+        ]);
+        let real = ws.canonicalize().unwrap().join("src/a.rs");
+        assert_eq!(
+            rule_for(
+                &r,
+                &Call::new("write", json!({ "path": real.to_str().unwrap() }), &ws)
+            )
+            .permission,
+            ToolPermission::Allow
+        );
+    }
+
+    /// As above, with the workspace given by its canonical path, as the
+    /// Session factory does.
+    #[cfg(unix)]
+    #[test]
+    fn allow_patterns_need_both_forms_in_a_canonical_workspace() {
+        let (_d, _link, real) = linked_tree();
+        let ws = real.join("ws");
+        let r = rules(&[("write(src/*)", "allow"), ("write", "ask")]);
+        let permission =
+            |path: &str| rule_for(&r, &Call::new("write", json!({ "path": path }), &ws)).permission;
+        assert_eq!(permission("src/a.rs"), ToolPermission::Allow);
+        let absolute = ws.join("src/a.rs");
+        assert_eq!(
+            permission(absolute.to_str().unwrap()),
+            ToolPermission::Allow
+        );
+        assert_eq!(permission("src/key"), ToolPermission::Ask);
+        assert_eq!(permission("src/../outside.txt"), ToolPermission::Ask);
+    }
+
+    /// An absolute allow pattern under the system temp directory (on macOS
+    /// `/tmp` is a root-owned link to `/private/tmp`) still matches, with
+    /// a canonical workspace elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_pattern_resolves_root_owned_links_in_its_prefix() {
+        let ws = tempfile::tempdir().unwrap();
+        let ws = ws.path().canonicalize().unwrap();
+        let tmp = tempfile::tempdir_in("/tmp").unwrap();
+        let name = tmp
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let r = rules(&[
+            (&format!("write(/tmp/{name}/*)"), "allow"),
+            ("write", "ask"),
+        ]);
+        let path = format!("/tmp/{name}/x.txt");
+        let call = Call::new("write", json!({ "path": path }), &ws);
+        assert_eq!(rule_for(&r, &call).permission, ToolPermission::Allow);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_allow_pattern_is_relative_to_the_cwd_only() {
+        let (_d, repo, svc) = repo_with_service();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let r = rules(&[("write(src/*)", "allow"), ("write", "ask")]);
+        let rule = |path: &str| {
+            let call = Call {
+                cwd: svc.clone(),
+                ..Call::new("write", json!({ "path": path }), &repo)
+            };
+            rule_for(&r, &call).permission
+        };
+        let outside_cwd = repo.join("src/x.rs");
+        assert_eq!(rule(outside_cwd.to_str().unwrap()), ToolPermission::Ask);
+        assert_eq!(rule("../src/x.rs"), ToolPermission::Ask);
+        assert_eq!(rule("src/x.rs"), ToolPermission::Allow);
+    }
+
+    /// A subagent's gate is bound to its own cwd; the parent's git root
+    /// and cwd stay bases for relative deny and ask patterns.
+    #[cfg(unix)]
+    #[test]
+    fn extra_rule_bases_apply_to_deny_and_ask_only() {
+        let (_d, repo, svc) = repo_with_service();
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        std::fs::write(repo.join("secrets/key"), "k").unwrap();
+        let r = rules(&[("read(secrets/*)", "deny"), ("write(secrets/*)", "allow")]);
+        let call = |tool: &str, path: &str, bases: Vec<PathBuf>| Call {
+            cwd: svc.clone(),
+            rule_bases: bases,
+            ..Call::new(tool, json!({ "path": path }), &svc)
+        };
+        let up = "../secrets/key";
+        assert_eq!(
+            rule_for(&r, &call("read", up, vec![])).permission,
+            ToolPermission::Allow
+        );
+        let bases = vec![repo.clone()];
+        assert_eq!(
+            rule_for(&r, &call("read", up, bases.clone())).permission,
+            ToolPermission::Deny
+        );
+        let write = rule_for(&r, &call("write", up, bases));
+        assert!(!write.specific, "an extra base does not widen an allow");
+    }
+
+    /// A git root with the cwd one level below it: project rules are
+    /// written relative to the cwd (`cwd/.loop/settings.json`).
+    #[cfg(unix)]
+    fn repo_with_service() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let svc = repo.join("svc");
+        for d in ["svc/secrets", "svc/migrations", "shared", ".git"] {
+            std::fs::create_dir_all(repo.join(d)).unwrap();
+        }
+        std::fs::write(svc.join("secrets/key"), "k").unwrap();
+        std::fs::write(svc.join(".env"), "e").unwrap();
+        std::fs::write(repo.join("shared/x"), "x").unwrap();
+        (dir, repo, svc)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_deny_and_ask_patterns_match_below_the_git_root() {
+        let (_d, repo, svc) = repo_with_service();
+        let r = rules(&[
+            ("read(secrets/*)", "deny"),
+            ("read(.env)", "deny"),
+            ("read(../shared/*)", "deny"),
+            ("write(migrations/*)", "ask"),
+            ("write", "allow"),
+        ]);
+        let rule = |tool: &str, path: &str| {
+            let call = Call {
+                cwd: svc.clone(),
+                ..Call::new(tool, json!({ "path": path }), &repo)
+            };
+            rule_for(&r, &call)
+        };
+        for path in ["secrets/key", ".env", "../shared/x"] {
+            assert_eq!(
+                rule("read", path).permission,
+                ToolPermission::Deny,
+                "{path}"
+            );
+        }
+        let absolute = svc.join("secrets/key");
+        assert_eq!(
+            rule("read", absolute.to_str().unwrap()).permission,
+            ToolPermission::Deny
+        );
+        let ask = rule("write", "migrations/001.sql");
+        assert_eq!((ask.permission, ask.specific), (ToolPermission::Ask, true));
+        assert_eq!(
+            rule("read", "src/main.rs").permission,
+            ToolPermission::Allow
+        );
+        // The search filter sees the walk's absolute paths.
+        let shown = |path: &Path| search_may_show_in(&r, "grep", path, &repo, &svc, &[], None);
+        assert!(!shown(&svc.join("secrets/key")));
+        assert!(shown(&svc.join("main.rs")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_pattern_never_follows_a_link_in_its_own_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let ssh = root.join("home/.ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(root.join("repo/.git")).unwrap();
+        std::fs::write(ssh.join("authorized_keys"), "").unwrap();
+        std::os::unix::fs::symlink(&ssh, root.join("repo/out")).unwrap();
+        let r = rules(&[
+            (
+                &format!("write({}/out/*)", root.join("repo").display()),
+                "allow",
+            ),
+            ("write", "ask"),
+        ]);
+        let keys = ssh.join("authorized_keys");
+        let call = Call::new(
+            "write",
+            json!({ "path": keys.to_str().unwrap() }),
+            root.join("repo"),
+        );
+        assert_eq!(rule_for(&r, &call).permission, ToolPermission::Ask);
+        let call = Call::new(
+            "write",
+            json!({ "path": "out/authorized_keys" }),
+            root.join("repo"),
+        );
+        assert_eq!(rule_for(&r, &call).permission, ToolPermission::Ask);
+    }
+
+    /// The tools do not expand `~`: `read ~/key` opens `cwd/~/key`.
+    #[cfg(unix)]
+    #[test]
+    fn deny_also_matches_the_literal_tilde_path_the_tools_open() {
+        let (_d, repo, svc) = repo_with_service();
+        std::os::unix::fs::symlink(svc.join("secrets"), svc.join("~")).unwrap();
+        let r = rules(&[(&format!("read({}/secrets/*)", svc.display()), "deny")]);
+        let call = Call {
+            cwd: svc.clone(),
+            home: Some(repo.join("elsewhere")),
+            ..Call::new("read", json!({ "path": "~/key" }), &repo)
+        };
+        assert_eq!(rule_for(&r, &call).permission, ToolPermission::Deny);
+    }
+
+    #[test]
+    fn normalising_paths() {
+        let n = |p: &str| normalise_path(Path::new(p));
+        assert_eq!(n("/a/./b/../c"), Path::new("/a/c"));
+        assert_eq!(n("/../a"), Path::new("/a"));
+        assert_eq!(n("a/../../b"), Path::new("../b"));
     }
 
     #[test]

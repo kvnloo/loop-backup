@@ -19,7 +19,14 @@ use serde_json::json;
 use tokio::sync::broadcast;
 
 async fn backend(responses: Vec<FauxResponse>, tools: Vec<AgentTool>) -> Arc<NativeBackend> {
-    NativeBackend::new(harness(responses, tools).await).await
+    let backend = NativeBackend::new(harness(responses, tools).await).await;
+    backend.set_command_gate(allow_all());
+    backend
+}
+
+/// A Policy gate that lets every user command run.
+fn allow_all() -> loop_agent::native_backend::CommandGate {
+    Arc::new(|_| Box::pin(async { Ok(()) }))
 }
 
 async fn harness(responses: Vec<FauxResponse>, tools: Vec<AgentTool>) -> Arc<AgentHarness> {
@@ -27,7 +34,7 @@ async fn harness(responses: Vec<FauxResponse>, tools: Vec<AgentTool>) -> Arc<Age
     script.extend(responses);
     let models = Arc::new(Models::new());
     models.set_provider(faux_provider(script));
-    let model = models.get_model("faux", "faux-model").unwrap();
+    let model = models.model("faux", "faux-model").unwrap();
     let repo = create_session_repository(create_in_memory_session_store(), None);
     let session = repo.create(None, None).await.unwrap();
     let host: Arc<dyn ExecutionEnv> = Arc::new(HostExecutionEnv::new(std::env::temp_dir()));
@@ -253,7 +260,7 @@ async fn services_are_available() {
     let shell = backend
         .local_shell()
         .unwrap()
-        .run(&session, "echo native-shell")
+        .run(&session, "echo native-shell", None)
         .await
         .unwrap();
     assert_eq!(shell.exit_code, 0);
@@ -427,4 +434,176 @@ async fn switching_back_to_a_session_continues_its_turn_numbering() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn a_user_command_defaults_to_the_bash_maximum() {
+    let harness = harness(Vec::new(), Vec::new()).await;
+    let backend = NativeBackend::new(Arc::clone(&harness)).await;
+    // Unconfigured: 600 s, the bash.maxTimeoutMs default.
+    assert_eq!(backend.shell_timeout(None).unwrap(), 600_000);
+    harness.set_bash_limits(loop_agent::harness::tools::BashLimits {
+        default_timeout_ms: 1_000,
+        max_timeout_ms: 30_000,
+    });
+    // Not the bash tool's per-call default: the configured maximum.
+    assert_eq!(backend.shell_timeout(None).unwrap(), 30_000);
+    assert_eq!(backend.shell_timeout(Some(30_000)).unwrap(), 30_000);
+    assert!(backend.shell_timeout(Some(30_001)).is_err());
+    assert!(backend.shell_timeout(Some(0)).is_err());
+    let session = backend.current_session().await;
+    let refused = backend
+        .local_shell()
+        .unwrap()
+        .run(&session, "true", Some(30_001))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("30000"), "{refused}");
+}
+
+/// A user command passes the Policy gate before it runs. The gate sees the
+/// Session and the command; a refusal stops it, and a backend with no gate
+/// refuses every command (fail closed).
+#[tokio::test]
+async fn a_user_command_passes_the_policy_gate_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let command = format!("touch {}", marker.display());
+    let harness = harness(Vec::new(), Vec::new()).await;
+    let ungated = NativeBackend::new(Arc::clone(&harness)).await;
+    let session = ungated.current_session().await;
+    let refused = ungated
+        .local_shell()
+        .unwrap()
+        .run(&session, &command, None)
+        .await
+        .unwrap_err();
+    assert!(
+        refused.to_string().contains("no permission gate"),
+        "{refused}"
+    );
+    assert!(!marker.exists());
+
+    let backend = NativeBackend::new(Arc::clone(&harness)).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate_seen = Arc::clone(&seen);
+    backend.set_command_gate(Arc::new(move |command| {
+        let refuse = command.command.contains("touch");
+        gate_seen.lock().unwrap().push(command);
+        Box::pin(async move {
+            if refuse {
+                Err(loop_agent::native_backend::CommandRefused(
+                    "Tool `bash` is denied by settings.toolPermissions".into(),
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }));
+    // A second gate does not replace the first.
+    backend.set_command_gate(allow_all());
+    let refused = backend
+        .local_shell()
+        .unwrap()
+        .run(&session, &command, None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("denied"), "{refused}");
+    assert!(!marker.exists(), "a refused command ran");
+    let ran = backend
+        .run_as(&session, "echo ok", None, None)
+        .await
+        .unwrap();
+    assert_eq!(ran.stdout.trim(), "ok");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].session, session.key);
+    assert_eq!(seen[1].command, "echo ok");
+    assert!(seen[0].caller.is_none(), "an in-process call has no caller");
+}
+
+#[tokio::test]
+async fn a_tool_lock_refuses_user_commands_and_cannot_be_lifted() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join("ran");
+    let command = format!("touch {}", marker.display());
+    let backend = backend(Vec::new(), Vec::new()).await;
+    let session = backend.current_session().await;
+    // Control: without a lock the command runs.
+    let ran = backend
+        .local_shell()
+        .unwrap()
+        .run(&session, &command, None)
+        .await
+        .unwrap();
+    assert_eq!(ran.exit_code, 0);
+    assert!(marker.exists());
+    std::fs::remove_file(&marker).unwrap();
+
+    backend.lock_tools(loop_protocol::ToolLock::Chat);
+    // A second, different lock does not replace the first.
+    backend.lock_tools(loop_protocol::ToolLock::Unknown);
+    assert_eq!(backend.tool_lock(), Some(loop_protocol::ToolLock::Chat));
+    let locked = BackendError::ToolLocked {
+        what: "session/shell".into(),
+        lock: loop_protocol::ToolLock::Chat,
+    };
+    assert_eq!(backend.shell_timeout(None).unwrap_err(), locked);
+    let refused = backend
+        .local_shell()
+        .unwrap()
+        .run(&session, &command, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, locked);
+    assert!(!marker.exists(), "the command ran under the lock");
+}
+
+/// A cancel after the turn's end, while its tree writes are pending, still
+/// releases the held end; the next prompt's updates flow.
+#[tokio::test]
+async fn a_cancel_while_the_turn_end_is_held_does_not_block_the_stream() {
+    let harness = harness(
+        vec![
+            FauxResponse::Text("first".into()),
+            FauxResponse::Text("second".into()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    let backend = NativeBackend::new(Arc::clone(&harness)).await;
+    let session = backend.current_session().await;
+    let mut rx = backend.subscribe();
+    let cancel = std::sync::Mutex::new(Some((Arc::clone(&backend), session.clone())));
+    harness.subscribe(move |event: loop_agent::AgentEvent| {
+        if matches!(event, loop_agent::AgentEvent::AgentEnd { .. }) {
+            if let Some((backend, session)) = cancel.lock().unwrap().take() {
+                backend.cancel(&session);
+            }
+        }
+        async {}
+    });
+    let first = backend.prompt(&session, text("one")).await.unwrap();
+    let _ = first.outcome().await;
+    assert!(collect_turn(&mut rx)
+        .await
+        .iter()
+        .any(|e| matches!(e.update, SessionUpdate::TurnEnded { .. })));
+    let second = backend.prompt(&session, text("two")).await.unwrap();
+    assert!(matches!(second.outcome().await, TurnOutcome::Completed(_)));
+    let updates: Vec<_> = collect_turn(&mut rx)
+        .await
+        .into_iter()
+        .map(|e| e.update)
+        .collect();
+    assert!(
+        matches!(
+            updates.last(),
+            Some(SessionUpdate::TurnEnded {
+                stop: StopReason::EndTurn,
+                ..
+            })
+        ),
+        "{updates:?}"
+    );
 }

@@ -1,11 +1,10 @@
-#![cfg(unix)]
 use loop_cli::session_cmd::{connect, drive, Input, SessionArgs, Terminal};
-use loop_protocol::{rpc::PeerInfo, AgentBackend, ContentBlock, SessionSpec};
-use loop_runtime::{log::MemoryEventLog, Runtime, RuntimeLimits};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use loop_protocol::rpc::PeerInfo;
+use loop_protocol::{AgentBackend, ContentBlock, SessionSpec};
+use loop_runtime::log::MemoryEventLog;
+use loop_runtime::{Runtime, RuntimeLimits};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
 
 /// Scripted keyboard: each input carries the time it was "typed".
@@ -117,7 +116,14 @@ async fn runtime_with_limits(
         permission_mode: Some("ask".into()),
         agent: None,
     };
-    Arc::new(Runtime::new(globals, opts, log, limits).await.unwrap())
+    Arc::new(
+        {
+            let store = globals.open_runtime_session_store().unwrap();
+            Runtime::new(globals, opts, log, store, limits)
+        }
+        .await
+        .unwrap(),
+    )
 }
 fn serve(
     rt: Arc<Runtime>,
@@ -133,6 +139,7 @@ fn serve(
         },
         loop_wire::server::ServeOptions {
             owns_backend: false,
+            authority: loop_wire::Authority::HostLocal,
         },
     )
 }
@@ -357,7 +364,7 @@ async fn numbered_approval_withdrawal_and_interrupts_use_the_wire() {
                 if forward.send(raw).is_err() { break; }
             }
         });
-        let served = serve(rt.clone(), loop_wire::transport::Transport { incoming, outgoing: server.outgoing });
+        let served = serve(rt.clone(), loop_wire::transport::Transport { incoming: incoming.into(), outgoing: server.outgoing, is_websocket: false });
         let (backend, events) = connect(client).await.unwrap(); let (tx, mut terminal, output) = script();
         let key = session.key.to_string();
         let task = tokio::spawn(async move { drive(backend, events, SessionArgs { id: Some(key), ..Default::default() }, &mut terminal).await });
@@ -464,19 +471,25 @@ impl loop_runtime::log::EventLog for GatedLog {
     }
     async fn read_after(
         &self,
+        tenant: &loop_runtime::log::Tenant,
         key: &loop_protocol::SessionKey,
         seq: u64,
     ) -> loop_runtime::log::Result<Vec<loop_runtime::log::LoggedEvent>> {
-        self.inner.read_after(key, seq).await
+        self.inner.read_after(tenant, key, seq).await
     }
     async fn read_runtime_after(
         &self,
+        scope: loop_runtime::log::Scope<'_>,
         seq: u64,
     ) -> loop_runtime::log::Result<Vec<loop_runtime::log::LoggedEvent>> {
-        self.inner.read_runtime_after(seq).await
+        self.inner.read_runtime_after(scope, seq).await
     }
-    async fn latest_seq(&self, key: &loop_protocol::SessionKey) -> loop_runtime::log::Result<u64> {
-        self.inner.latest_seq(key).await
+    async fn latest_seq(
+        &self,
+        tenant: &loop_runtime::log::Tenant,
+        key: &loop_protocol::SessionKey,
+    ) -> loop_runtime::log::Result<u64> {
+        self.inner.latest_seq(tenant, key).await
     }
     async fn allocate_generation(
         &self,
@@ -488,6 +501,39 @@ impl loop_runtime::log::EventLog for GatedLog {
     }
     async fn finish_generation(&self, generation: u64, ms: i64) -> loop_runtime::log::Result<()> {
         self.inner.finish_generation(generation, ms).await
+    }
+    async fn sync(&self) -> loop_runtime::log::Result<()> {
+        self.inner.sync().await
+    }
+    async fn read_session_page(
+        &self,
+        tenant: &loop_runtime::log::Tenant,
+        session: &loop_protocol::SessionKey,
+        after_seq: u64,
+        through_seq: Option<u64>,
+        limit: loop_runtime::log::PageLimit,
+    ) -> loop_runtime::log::Result<loop_runtime::log::Page<loop_runtime::log::LoggedEvent>> {
+        self.inner
+            .read_session_page(tenant, session, after_seq, through_seq, limit)
+            .await
+    }
+    async fn session_summary(
+        &self,
+        tenant: &loop_runtime::log::Tenant,
+        session: &loop_protocol::SessionKey,
+    ) -> loop_runtime::log::Result<Option<loop_runtime::log::SessionSummary>> {
+        self.inner.session_summary(tenant, session).await
+    }
+    async fn recovery_page(
+        &self,
+        scope: loop_runtime::log::Scope<'_>,
+        from_generation: u64,
+        after_global: u64,
+        limit: loop_runtime::log::PageLimit,
+    ) -> loop_runtime::log::Result<loop_runtime::log::Page<loop_runtime::log::LoggedEvent>> {
+        self.inner
+            .recovery_page(scope, from_generation, after_global, limit)
+            .await
     }
 }
 
@@ -562,8 +608,9 @@ async fn connection_loss_reports_error_and_leaves_the_session_running() {
             }
         });
         let (backend, events) = connect(loop_wire::transport::Transport {
-            incoming,
+            incoming: incoming.into(),
             outgoing: client.outgoing,
+            is_websocket: false,
         })
         .await
         .unwrap();
@@ -631,7 +678,7 @@ async fn buffered_withdrawn_answer_never_answers_the_next_request_or_becomes_a_p
                 captured.lock().unwrap().push(serde_json::from_str(&raw).unwrap());
                 if forward.send(raw).is_err() { break; }
             }});
-            let served = serve(rt.clone(), loop_wire::transport::Transport { incoming, outgoing: server.outgoing });
+            let served = serve(rt.clone(), loop_wire::transport::Transport { incoming: incoming.into(), outgoing: server.outgoing, is_websocket: false });
             let (backend, events) = connect(client).await.unwrap(); let (tx, script, output) = script();
             let (enable, enabled) = tokio::sync::watch::channel(false); let mut terminal = PausedInput { script, enabled };
             let key = session.key.to_string();
@@ -691,8 +738,8 @@ async fn runtime_loss_after_detach_request_closes_locally_without_a_shutdown_rpc
             }
             closed_peer.notify_one();
         });
-        let served = serve(rt.clone(), loop_wire::transport::Transport { incoming: server_incoming, outgoing: server.outgoing });
-        let (backend, events) = connect(loop_wire::transport::Transport { incoming, outgoing: client.outgoing }).await.unwrap();
+        let served = serve(rt.clone(), loop_wire::transport::Transport { incoming: server_incoming.into(), outgoing: server.outgoing, is_websocket: false });
+        let (backend, events) = connect(loop_wire::transport::Transport { incoming: incoming.into(), outgoing: client.outgoing, is_websocket: false }).await.unwrap();
         let (tx, mut terminal, _) = script(); tx.send(Input::Eof).unwrap();
         let result = tokio::time::timeout(Duration::from_secs(20), drive(backend, events, SessionArgs { id: Some(session.key.to_string()), ..Default::default() }, &mut terminal)).await.expect("cleanup hung after Runtime loss");
         assert!(result.is_err());
@@ -746,7 +793,11 @@ async fn interrupts_cancel_and_detach_before_gated_replay_finishes() {
         });
         let served = serve(
             rt.clone(),
-            loop_wire::transport::Transport { incoming, outgoing },
+            loop_wire::transport::Transport {
+                incoming: incoming.into(),
+                outgoing: outgoing.into(),
+                is_websocket: false,
+            },
         );
         let (backend, events) = connect(client).await.unwrap();
         let (tx, mut terminal, output) = script();
@@ -917,8 +968,9 @@ async fn a_subagents_escalation_is_labelled_and_withdrawn_by_its_own_session() {
         let served = serve(
             rt.clone(),
             loop_wire::transport::Transport {
-                incoming,
+                incoming: incoming.into(),
                 outgoing: server.outgoing,
+                is_websocket: false,
             },
         );
         let (backend, events) = connect(client).await.unwrap();
@@ -1029,9 +1081,8 @@ async fn a_slow_session_list_never_delays_a_subagents_escalation() {
         let served = serve(
             rt.clone(),
             loop_wire::transport::Transport {
-                incoming,
-                outgoing: server.outgoing,
-            },
+                incoming: incoming.into(),
+                outgoing: server.outgoing, is_websocket: false },
         );
         let (backend, events) = connect(client).await.unwrap();
         let (tx, mut terminal, output) = script();
@@ -1178,9 +1229,13 @@ async fn close_unloads_an_idle_session_releases_its_lease_and_reload_continues_s
         result.unwrap();
         assert!(text.contains("is not loaded"), "{text}");
         // Data is kept: loading again continues the Session's sequence.
-        let before = loop_runtime::log::EventLog::latest_seq(log.as_ref(), &session.key)
-            .await
-            .unwrap();
+        let before = loop_runtime::log::EventLog::latest_seq(
+            log.as_ref(),
+            &loop_runtime::log::Tenant::local(),
+            &session.key,
+        )
+        .await
+        .unwrap();
         assert!(before > 0);
         let mut updates = rt.subscribe();
         let reloaded = rt
@@ -1511,7 +1566,12 @@ async fn ctrl_c_cancels_the_turn_and_drops_queued_prompts() {
         // Only the first prompt ever reached the Runtime.
         use loop_runtime::log::EventLog;
         let prompts = log
-            .read_runtime_after(0)
+            .read_runtime_after(
+                loop_runtime::log::Scope::System(
+                    &loop_runtime::log::SystemScope::for_runtime_startup(),
+                ),
+                0,
+            )
             .await
             .unwrap()
             .into_iter()
@@ -1556,7 +1616,12 @@ async fn detaching_while_an_approval_is_shown_leaves_it_pending() {
         assert!(rt.is_busy(&session), "detaching answered the approval");
         use loop_runtime::log::EventLog;
         assert!(!log
-            .read_runtime_after(0)
+            .read_runtime_after(
+                loop_runtime::log::Scope::System(
+                    &loop_runtime::log::SystemScope::for_runtime_startup()
+                ),
+                0
+            )
             .await
             .unwrap()
             .iter()
@@ -1596,6 +1661,7 @@ async fn closed_session_in(rt: &Arc<Runtime>, cwd: &std::path::Path, name: &str)
         .new_session(SessionSpec {
             cwd: Some(cwd.into()),
             name: Some(name.into()),
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1620,6 +1686,7 @@ async fn the_default_list_is_loaded_sessions_and_this_folder_newest_first() {
             .new_session(SessionSpec {
                 cwd: Some(elsewhere.clone()),
                 name: Some("Loaded".into()),
+                ..Default::default()
             })
             .await
             .unwrap()
@@ -1772,9 +1839,8 @@ async fn each_approval_is_numbered_from_one_and_ignores_earlier_typing() {
         let served = serve(
             rt.clone(),
             loop_wire::transport::Transport {
-                incoming,
-                outgoing: server.outgoing,
-            },
+                incoming: incoming.into(),
+                outgoing: server.outgoing, is_websocket: false },
         );
         let (backend, events) = connect(client).await.unwrap();
         let (tx, script, output) = script();

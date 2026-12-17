@@ -8,11 +8,10 @@ use anyhow::bail;
 use loop_agent::harness::{
     create_bash_tool_with, create_edit_tool, create_exit_plan_tool, create_read_tool,
     create_session_repository, create_sqlite_session_store, create_todo_tool, create_write_tool,
-    search_tools_with_filter, verify_web_search_key, AgentHarness, AgentHarnessOptions,
-    AgentHarnessResources, HostExecutionEnv, KrunIsolation, KrunSandbox, LocalSandboxRuntime,
-    Sandbox, SandboxMode, WebSearchConfig,
+    search_tools_with_filter, AgentHarness, AgentHarnessOptions, AgentHarnessResources,
+    SandboxMode,
 };
-use loop_agent::types::{AgentThinkingLevel, AgentTool};
+use loop_agent::types::AgentTool;
 use loop_ai::providers::{custom_provider, CustomModelSpec, CustomProviderConfig};
 use loop_ai::{CreateModelsOptions, FileModelsStore, Models, ModelsRefreshOptions};
 
@@ -27,9 +26,10 @@ use crate::config::settings::{
 };
 use crate::config::trust::TrustStore;
 use crate::model_selection::StartupModel;
-use crate::resources::{load_resources, LoadedResources};
+use crate::provider_login::ProviderStores;
+use crate::resources::{load_resources_in, LoadedResources};
 use crate::system_prompt::{
-    build_system_prompt, default_tool_snippets, load_context_files, BuildSystemPromptOptions,
+    build_system_prompt, default_tool_snippets, load_context_files_in, BuildSystemPromptOptions,
     ContextFile,
 };
 use crate::theme::{theme_search_dirs, Theme};
@@ -119,6 +119,8 @@ pub struct Runtime {
 pub struct SessionShutdown {
     harness: Arc<AgentHarness>,
     store: Option<Arc<dyn loop_agent::harness::session::SessionStore>>,
+    /// Releases work queued for the next turn.
+    native: Option<Arc<loop_agent::native_backend::NativeBackend>>,
     grace: std::time::Duration,
 }
 
@@ -134,8 +136,16 @@ impl SessionShutdown {
         Self {
             harness,
             store,
+            native: None,
             grace: SHUTDOWN_GRACE,
         }
+    }
+
+    /// Also release what `native` holds for the next turn, such as a
+    /// sandbox started ahead of it.
+    pub fn with_native(mut self, native: Arc<loop_agent::native_backend::NativeBackend>) -> Self {
+        self.native = Some(native);
+        self
     }
 
     /// How long to wait for the current turn to stop (default 5 s).
@@ -145,20 +155,28 @@ impl SessionShutdown {
     }
 
     /// Stop admission, cancel the current turn and wait for it to finish:
-    /// its tools, writes and `Settled` hooks. Only then release this store's
-    /// leases. A turn still running after the grace keeps them, and this
-    /// returns an error: the Session is not handed on while work in this
-    /// process may still touch it. Safe to repeat.
+    /// its tools, writes and `Settled` hooks. Remove the harness's sandbox
+    /// container (Podman), also when the turn did not stop. Only then release this
+    /// store's leases. A turn still running after the grace keeps them, and
+    /// this returns an error: the Session is not handed on while work in
+    /// this process may still touch it. Safe to repeat.
     pub async fn run(&self) -> anyhow::Result<()> {
         // Requested once per harness: it clears queued work and runs the
         // `shutdown_requested` hooks, which must not fire again on a repeat.
         if !self.harness.is_shutting_down() {
             self.harness.request_shutdown();
         }
-        if tokio::time::timeout(self.grace, self.harness.wait_for_settled())
+        if let Some(native) = &self.native {
+            native.release_next_turn().await;
+        }
+        let settled = tokio::time::timeout(self.grace, self.harness.wait_for_settled())
             .await
-            .is_err()
-        {
+            .is_ok();
+        // This process ends next: remove its sandbox container, also when the
+        // turn did not stop. Safe to repeat: the harness then keeps no
+        // container. Other sandboxes (Seatbelt) end with the process.
+        self.harness.clear_sandbox_outliving_process().await;
+        if !settled {
             anyhow::bail!(
                 "the turn did not stop within {} s; its Session lease is kept until this process exits and expires 30 s later",
                 self.grace.as_secs_f32()
@@ -178,6 +196,7 @@ impl Runtime {
     /// A handle that ends this Surface's Session work and releases its leases.
     pub fn session_shutdown(&self) -> SessionShutdown {
         SessionShutdown::new(Arc::clone(&self.harness), self.session_store.clone())
+            .with_native(Arc::clone(&self.native))
     }
 }
 
@@ -224,57 +243,53 @@ impl Runtime {
     }
 
     /// The reasoning effort Loop's own agent uses with the selected model:
-    /// the saved level, or `off` when the model does not accept it.
+    /// the Session's level, or `off` when the model does not accept it.
     pub fn native_effort(&self) -> String {
-        let saved = self.settings.default_thinking_level.to_lowercase();
-        if native_efforts(self.selected_model.as_ref(), &NATIVE_EFFORTS).contains(&saved) {
-            saved
-        } else {
-            "off".into()
-        }
+        loop_agent::effort::effective_effort(
+            self.selected_model.as_ref(),
+            self.native.thinking_level(),
+        )
     }
 
     /// The reasoning effort levels on offer, and the current one.
     pub async fn efforts(&self) -> anyhow::Result<(Vec<String>, String)> {
-        if self.is_native() {
-            let current = self.native_effort();
-            return Ok((
-                native_efforts(self.selected_model.as_ref(), &NATIVE_EFFORTS),
-                current,
-            ));
-        }
+        let session = self.session_ref();
         let control = self
             .backend
             .model_control()
             .ok_or_else(|| anyhow::anyhow!("this subscription has no reasoning effort setting"))?;
-        let choices = control.efforts(&self.session_ref()).await?;
+        let choices = control.efforts(&session).await?;
         let levels = choices.models.into_iter().map(|m| m.id).collect();
         Ok((levels, choices.current.unwrap_or_default()))
     }
 
-    /// Set the reasoning effort to `level` and remember it for the next
-    /// session. Returns the level set.
+    /// Set the Session's reasoning effort to `level` and remember it for the
+    /// next session. Returns the level set.
     pub async fn set_effort(&mut self, level: &str) -> anyhow::Result<String> {
         let level = level.trim().to_lowercase();
-        let (levels, _) = self.efforts().await?;
-        if !levels.contains(&level) {
-            anyhow::bail!(
-                "unknown effort `{level}`; choose one of: {}",
-                levels.join(", ")
-            );
-        }
+        let session = self.session_ref();
+        let control = self
+            .backend
+            .model_control()
+            .ok_or_else(|| anyhow::anyhow!("this subscription has no reasoning effort setting"))?;
         match self.active_agent.clone() {
             None => {
-                self.harness
-                    .set_thinking_level(parse_thinking(&level))
-                    .await;
+                control.set_effort(&session, &level, None).await?;
+                // Today's TUI also makes the choice the default for new Sessions.
                 self.settings.default_thinking_level = level.clone();
+                self.native
+                    .set_default_effort(loop_agent::effort::parse_thinking(&level));
                 self.save_settings()?;
             }
             Some(id) => {
-                if let Some(control) = self.backend.model_control() {
-                    control.set_effort(&self.session_ref(), &level).await?;
+                let (levels, _) = self.efforts().await?;
+                if !levels.contains(&level) {
+                    anyhow::bail!(
+                        "unknown effort `{level}`; choose one of: {}",
+                        levels.join(", ")
+                    );
                 }
+                control.set_effort(&session, &level, None).await?;
                 self.agents.remember_effort(&id, &level)?;
                 self.agent_effort = Some(level.clone());
             }
@@ -286,9 +301,9 @@ impl Runtime {
     /// off → low → medium → high.
     pub async fn cycle_effort(&mut self) -> anyhow::Result<String> {
         let (levels, current) = if self.is_native() {
-            let levels = native_efforts(
+            let levels = loop_agent::effort::native_efforts(
                 self.selected_model.as_ref(),
-                &["off", "low", "medium", "high"],
+                &loop_agent::effort::CYCLE_EFFORTS,
             );
             (levels, self.native_effort())
         } else {
@@ -318,6 +333,7 @@ impl Runtime {
     /// Save `provider/model` as the default for the next start.
     pub fn remember_model(&mut self, provider: &str, model: &str) -> anyhow::Result<()> {
         self.settings.set_selected_model(provider, model);
+        self.sync_native_default_model();
         self.save_settings()
     }
 
@@ -432,17 +448,13 @@ impl Runtime {
                 }
             }
         }
-        if let Ok(ctx) = self.harness.session_context().await {
-            let recorded = ctx.model.as_ref().and_then(|(provider, model)| {
-                self.models
-                    .get_model(provider, model)
-                    .filter(|_| !self.credentials.is_logged_out(provider))
-            });
-            if let Some(model) = recorded {
-                self.harness.set_model(model.clone()).await;
-                self.selected_model = Some(model);
-                self.model_note = None;
-            }
+        self.native.restore_config().await?;
+        let restored = self.harness.model().await;
+        if restored.as_ref().map(|m| (&m.provider, &m.id))
+            != self.selected_model.as_ref().map(|m| (&m.provider, &m.id))
+        {
+            self.selected_model = restored;
+            self.model_note = None;
         }
         Ok(())
     }
@@ -480,12 +492,32 @@ impl Runtime {
                     .new_session(loop_protocol::SessionSpec {
                         cwd: Some(self.cwd.clone()),
                         name: None,
+                        ..Default::default()
                     })
                     .await?;
                 self.session_id = session.native_id;
+                // A new Session starts on the default model.
+                self.selected_model = self.harness.model().await;
                 Ok(())
             }
         }
+    }
+
+    /// Point Loop's own new Sessions at the saved default model. A default
+    /// that is a subscription agent leaves the native default unchanged.
+    fn sync_native_default_model(&self) {
+        let Some((provider, id)) = self.settings.selected_model() else {
+            self.native.set_default_model(None);
+            return;
+        };
+        if self.agents.entry(provider).is_some() {
+            return;
+        }
+        let model = self
+            .models
+            .model(provider, id)
+            .filter(|m| !self.credentials.is_logged_out(&m.provider));
+        self.native.set_default_model(model);
     }
 
     /// The active session as the backend interface names it.
@@ -588,7 +620,7 @@ impl Runtime {
         .await;
         let mut all_tools: Vec<_> = self
             .harness
-            .get_tools()
+            .tools()
             .await
             .into_iter()
             .filter(|tool| !tool.name.starts_with("mcp__"))
@@ -606,60 +638,35 @@ impl Runtime {
         &mut self,
         request: &crate::config::ProviderLoginRequest,
     ) -> anyhow::Result<ConnectedProvider> {
-        use crate::config::providers::upsert_custom_provider;
-
-        request.validate()?;
-        let (id, name) = (request.provider_id(), request.display_name());
-        if let (Some(preset), Some(key)) = (request.preset(), request.api_key()) {
-            preset
-                .verify_key(key)
-                .await
-                .map_err(|e| anyhow::anyhow!("{name} rejected the key: {e}"))?;
+        let connected = ProviderStores {
+            agent_dir: &self.agent_dir,
+            models: &self.models,
+            credentials: &self.credentials,
         }
-        let entry = request.custom_entry();
-        let provider = match &entry {
-            Some(entry) => Arc::new(entry.provider()),
-            None => self
-                .models
-                .get_provider(&id)
-                .ok_or_else(|| anyhow::anyhow!("unknown provider {id}"))?,
-        };
-        let previous_models = provider.get_models();
-        // Validate without saving a candidate key or lifting explicit logout.
-        provider
-            .refresh_models(loop_ai::RefreshModelsContext {
-                api_key: request.api_key().map(str::to_owned),
-                store: Some(Arc::clone(self.models.models_store())),
-                allow_network: true,
-                force: true,
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("could not list {name} models: {e}"))?;
-        let model_count = provider.get_models().len();
-        if model_count == 0 {
-            anyhow::bail!("could not list {name} models: no models were listed");
-        }
-        let previous_custom = self.settings.providers.clone();
-        if let Some(entry) = &entry {
-            upsert_custom_provider(&mut self.settings.providers, entry.clone());
-            if let Err(error) = self.save_settings() {
-                self.settings.providers = previous_custom;
-                provider.set_models(previous_models);
-                return Err(error);
-            }
-        }
-        if let Err(error) = self
-            .credentials
-            .connect(&id, request.api_key().map(loop_ai::Credential::api_key))
+        .connect_model_provider(&mut self.settings, request)
+        .await?;
+        let (id, name) = (connected.id.clone(), connected.name.clone());
+        if let Some(model_id) = self
+            .selected_model
+            .as_ref()
+            .filter(|model| model.provider == id)
+            .map(|model| model.id.clone())
         {
-            provider.set_models(previous_models);
-            if entry.is_some() {
-                self.settings.providers = previous_custom;
+            if let Some(model) = self.models.model(&id, &model_id) {
+                self.harness.set_model(model.clone()).await;
+                self.selected_model = Some(model);
+            } else {
+                self.harness.clear_model().await;
+                self.selected_model = None;
+                self.model_note = Some(format!(
+                    "{id}/{model_id} is no longer available; select a model with /model"
+                ));
+                self.settings.clear_selected_model();
                 self.save_settings()?;
             }
-            return Err(error.context("could not save login"));
         }
-        self.models.set_provider(provider);
+        // The default's metadata may have changed with the provider.
+        self.sync_native_default_model();
         self.needs_provider_setup = false;
         if id == loop_ai::providers::SOKET_PROVIDER_ID {
             // The Soket key also powers the default web search and fetch.
@@ -667,11 +674,7 @@ impl Runtime {
                 anyhow::anyhow!("{name} connected, but web tools could not be refreshed: {e:#}")
             })?;
         }
-        Ok(ConnectedProvider {
-            id,
-            name,
-            model_count,
-        })
+        Ok(connected)
     }
 
     /// `/login tavily|brave`: verify the key with a probe search, save it in the
@@ -683,38 +686,13 @@ impl Runtime {
         provider: &str,
         api_key: &str,
     ) -> anyhow::Result<String> {
-        let provider = provider.trim().to_ascii_lowercase();
-        let name = crate::config::web_search_display_name(&provider);
-        if !crate::config::is_web_search_provider(&provider) {
-            anyhow::bail!("unknown web-search provider '{provider}'");
+        let name = ProviderStores {
+            agent_dir: &self.agent_dir,
+            models: &self.models,
+            credentials: &self.credentials,
         }
-        if api_key.trim().is_empty() {
-            anyhow::bail!("{name} needs an API key");
-        }
-        // Keep a same-backend baseUrl / private-address opt-in when re-logging in.
-        let mut config = match &self.settings.web_search {
-            Some(existing) if existing.provider_id() == provider => existing.clone(),
-            _ => WebSearchConfig::default(),
-        };
-        config.provider = Some(provider.clone());
-        config.enabled = true;
-        verify_web_search_key(&config, api_key)
-            .await
-            .map_err(|e| anyhow::anyhow!("{name} rejected the key: {e}"))?;
-
-        let previous_config = self.settings.web_search.replace(config);
-        if let Err(error) = self.save_settings() {
-            self.settings.web_search = previous_config;
-            return Err(error);
-        }
-        if let Err(error) = self
-            .credentials
-            .connect(&provider, Some(loop_ai::Credential::api_key(api_key)))
-        {
-            self.settings.web_search = previous_config;
-            self.save_settings()?;
-            return Err(error.context("could not save login"));
-        }
+        .connect_web_search(&mut self.settings, provider, api_key)
+        .await?;
         self.rebuild_tools().await?;
         Ok(name)
     }
@@ -728,11 +706,12 @@ impl Runtime {
         {
             return self.disconnect_provider(&provider).await;
         }
-        let name = crate::config::web_search_display_name(&provider);
-        if !crate::config::is_web_search_provider(&provider) {
-            anyhow::bail!("unknown search provider {provider}");
+        let name = ProviderStores {
+            agent_dir: &self.agent_dir,
+            models: &self.models,
+            credentials: &self.credentials,
         }
-        self.credentials.logout(&provider)?;
+        .disconnect_web_search(&provider)?;
         self.rebuild_tools().await?;
         Ok(name)
     }
@@ -778,7 +757,7 @@ impl Runtime {
             .iter()
             .find(|m| offered.models.iter().any(|o| o.id == **m))?;
         if offered.current.as_deref() != Some(*wanted) {
-            if let Err(e) = control.set_mode(&session, wanted).await {
+            if let Err(e) = control.set_mode(&session, wanted, None).await {
                 tracing::warn!("could not set the agent's mode to {wanted}: {e}");
                 return offered.current;
             }
@@ -861,7 +840,7 @@ impl Runtime {
     }
 
     async fn refresh_system_prompt(&self) {
-        let tools = self.harness.get_tools().await;
+        let tools = self.harness.tools().await;
         let selected: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
         let snippets = default_tool_snippets();
         let prompt = build_system_prompt(BuildSystemPromptOptions {
@@ -878,11 +857,10 @@ impl Runtime {
     /// Disconnect a model or search provider, respecting shared credentials.
     pub async fn logout_provider(&mut self, provider: &str) -> anyhow::Result<String> {
         let provider = provider.trim().to_ascii_lowercase();
-        match loop_agent::harness::web_search_backend(&provider) {
-            Some(backend) if !backend.shares_model_provider_key => {
-                self.disconnect_web_search(&provider).await
-            }
-            _ => self.disconnect_provider(&provider).await,
+        if crate::provider_login::is_search_only(&provider) {
+            self.disconnect_web_search(&provider).await
+        } else {
+            self.disconnect_provider(&provider).await
         }
     }
 
@@ -890,25 +868,12 @@ impl Runtime {
     /// selected model from that provider is deselected.
     pub async fn disconnect_provider(&mut self, id: &str) -> anyhow::Result<String> {
         let id = id.trim().to_ascii_lowercase();
-        let custom_index = self.settings.providers.iter().position(|p| p.id == id);
-        let preset = loop_ai::providers::provider_preset(&id);
-        if custom_index.is_none()
-            && preset.is_none()
-            && self.models.get_provider(&id).is_none()
-            && self.credentials.get(&id).is_none()
-        {
-            anyhow::bail!("{id} is not connected");
+        let name = ProviderStores {
+            agent_dir: &self.agent_dir,
+            models: &self.models,
+            credentials: &self.credentials,
         }
-        self.credentials.logout(&id)?;
-        let name = match custom_index {
-            Some(index) => {
-                let entry = self.settings.providers.remove(index);
-                self.models.remove_provider(&id);
-                self.save_settings()?;
-                entry.name
-            }
-            None => preset.map_or_else(|| id.clone(), |p| p.name.to_string()),
-        };
+        .disconnect_model_provider(&mut self.settings, &id)?;
         if self
             .selected_model
             .as_ref()
@@ -920,6 +885,7 @@ impl Runtime {
             self.selected_model = None;
             self.harness.clear_model().await;
             self.settings.clear_selected_model();
+            self.sync_native_default_model();
             self.save_settings()?;
         }
         if id == loop_ai::providers::SOKET_PROVIDER_ID {
@@ -930,7 +896,8 @@ impl Runtime {
         Ok(name)
     }
 
-    /// Select `provider/id` for this and future runs (harness + saved settings).
+    /// Select `provider/id` for Loop's own Session and future runs (the
+    /// Session records it; the TUI also saves it as the default).
     pub async fn select_model(
         &mut self,
         provider: &str,
@@ -941,10 +908,18 @@ impl Runtime {
         }
         let model = self
             .models
-            .get_model(provider, id)
+            .model(provider, id)
             .ok_or_else(|| anyhow::anyhow!("model not found: {provider}/{id}"))?;
-        self.harness.set_model(model.clone()).await;
+        let session = self.native.current_session().await;
+        loop_protocol::ModelControl::set_model(
+            self.native.as_ref(),
+            &session,
+            &format!("{provider}/{id}"),
+            None,
+        )
+        .await?;
         self.settings.set_selected_model(provider, id);
+        self.sync_native_default_model();
         self.selected_model = Some(model.clone());
         self.model_note = None;
         self.save_settings()?;
@@ -960,16 +935,17 @@ impl Runtime {
 
     /// Models of connected providers, in picker order (Soket first).
     pub async fn available_models(&self) -> Vec<loop_ai::Model> {
-        crate::config::providers::sort_models_for_picker(self.models.get_available().await)
+        crate::config::providers::sort_models_for_picker(self.models.available().await)
     }
 
     /// Ids of providers usable right now (presets with a key, then custom providers).
     pub fn connected_providers(&self) -> Vec<String> {
-        crate::config::providers::connected_providers(
-            self.credentials.as_ref(),
-            &self.settings.providers,
-            |k| std::env::var(k).ok(),
-        )
+        ProviderStores {
+            agent_dir: &self.agent_dir,
+            models: &self.models,
+            credentials: &self.credentials,
+        }
+        .connected(&self.settings)
     }
 }
 
@@ -1067,7 +1043,7 @@ pub fn startup_permission_mode(
     if let Some(value) = flag {
         let mode = PermissionMode::parse(value).ok_or_else(|| {
             anyhow::anyhow!(
-                "unknown --permission-mode `{value}`: use read-only, ask, accept-edits or full-access"
+                "unknown --permission-mode `{value}`: use read-only, ask, accept-edits, full-access or plan"
             )
         })?;
         return Ok((mode, None));
@@ -1190,11 +1166,35 @@ pub fn build_models(
         models_store: Some(store),
     }));
     crate::config::providers::register_providers(&models, custom);
-    load_custom_models_json(agent_dir, &models)?;
+    load_custom_models_json(agent_dir, &models, custom)?;
     Ok(models)
 }
 
-fn load_custom_models_json(agent_dir: &Path, models: &Models) -> anyhow::Result<()> {
+/// Reread `models.json` and the settings' custom providers into `models`,
+/// replacing providers of the same id, then rehydrate from the local
+/// catalog cache. Never touches the network.
+pub async fn reload_model_definitions(
+    agent_dir: &Path,
+    models: &Models,
+    custom: &[crate::config::CustomProviderEntry],
+) -> anyhow::Result<()> {
+    crate::config::providers::register_providers(models, custom);
+    load_custom_models_json(agent_dir, models, custom)?;
+    let _ = models
+        .refresh(ModelsRefreshOptions {
+            allow_network: Some(false),
+            force: false,
+            provider_id: None,
+        })
+        .await;
+    Ok(())
+}
+
+pub(crate) fn load_custom_models_json(
+    agent_dir: &Path,
+    models: &Models,
+    custom: &[crate::config::CustomProviderEntry],
+) -> anyhow::Result<()> {
     let path = models_json_path(agent_dir);
     if !path.exists() {
         return Ok(());
@@ -1223,7 +1223,7 @@ fn load_custom_models_json(agent_dir: &Path, models: &Models) -> anyhow::Result<
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let model_specs = p
+            let mut model_specs = p
                 .get("models")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -1240,6 +1240,13 @@ fn load_custom_models_json(agent_dir: &Path, models: &Models) -> anyhow::Result<
                 .unwrap_or_default();
             if model_specs.is_empty() {
                 continue;
+            }
+            if let Some(entry) = custom.iter().find(|entry| entry.id == id) {
+                for saved in entry.models.iter().flatten() {
+                    if !model_specs.iter().any(|spec| spec.id == saved.id) {
+                        model_specs.push(saved.spec());
+                    }
+                }
             }
             models.set_provider(custom_provider(CustomProviderConfig {
                 id: id.into(),
@@ -1265,7 +1272,7 @@ fn parse_model_spec(m: &serde_json::Value, id: &str) -> CustomModelSpec {
             .or_else(|| m.get(snake))
             .and_then(|v| v.as_u64())
     };
-    CustomModelSpec::new(id)
+    let mut spec = CustomModelSpec::new(id)
         .with_reasoning(
             m.get("reasoning")
                 .and_then(|v| v.as_bool())
@@ -1273,7 +1280,23 @@ fn parse_model_spec(m: &serde_json::Value, id: &str) -> CustomModelSpec {
         )
         .with_name(m.get("name").and_then(|v| v.as_str()))
         .with_context_window(field("contextWindow", "context_window"))
-        .with_max_tokens(field("maxTokens", "max_tokens"))
+        .with_max_tokens(field("maxTokens", "max_tokens"));
+    let thinking_format = m
+        .get("thinkingFormat")
+        .or_else(|| m.get("thinking_format"))
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let supports_metadata = m
+        .get("supportsMetadata")
+        .or_else(|| m.get("supports_metadata"))
+        .and_then(|value| value.as_bool());
+    if thinking_format.is_some() || supports_metadata.is_some() {
+        spec = spec.with_compat(loop_ai::OpenAICompletionsCompat {
+            thinking_format,
+            supports_metadata,
+            ..Default::default()
+        });
+    }
+    spec
 }
 
 /// Resolve project trust (ask interactively when needed).
@@ -1311,55 +1334,6 @@ pub fn resolve_trust(
             trust.set(cwd, yes)?;
             Ok(yes)
         }
-    }
-}
-
-/// Reasoning effort levels of Loop's own agent, as `/effort` names them.
-const NATIVE_EFFORTS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-
-/// The levels of `candidates` that `model` accepts: only `off` for a model
-/// without reasoning, and none its thinking map marks unsupported.
-fn native_efforts(model: Option<&loop_ai::Model>, candidates: &[&str]) -> Vec<String> {
-    candidates
-        .iter()
-        .filter(|level| {
-            let Some(model) = model else {
-                return true;
-            };
-            let Some(reasoning) = parse_thinking(level).to_reasoning() else {
-                return true; // "off" is always available
-            };
-            model.reasoning
-                && !loop_ai::reasoning_rejected(model)
-                && model.thinking_level_map.as_ref().is_none_or(|map| {
-                    map.get(&loop_ai::ModelThinkingLevel::from(reasoning)) != Some(&None)
-                })
-        })
-        .map(|level| (*level).to_owned())
-        .collect()
-}
-
-fn parse_thinking(s: &str) -> AgentThinkingLevel {
-    match s.to_lowercase().as_str() {
-        "minimal" => AgentThinkingLevel::Minimal,
-        "low" => AgentThinkingLevel::Low,
-        "medium" => AgentThinkingLevel::Medium,
-        "high" => AgentThinkingLevel::High,
-        "xhigh" => AgentThinkingLevel::XHigh,
-        "max" => AgentThinkingLevel::Max,
-        _ => AgentThinkingLevel::Off,
-    }
-}
-
-fn thinking_label(level: AgentThinkingLevel) -> &'static str {
-    match level {
-        AgentThinkingLevel::Off => "off",
-        AgentThinkingLevel::Minimal => "minimal",
-        AgentThinkingLevel::Low => "low",
-        AgentThinkingLevel::Medium => "medium",
-        AgentThinkingLevel::High => "high",
-        AgentThinkingLevel::XHigh => "xhigh",
-        AgentThinkingLevel::Max => "max",
     }
 }
 
@@ -1412,7 +1386,14 @@ pub async fn bootstrap(mut opts: BootstrapOpts) -> anyhow::Result<Runtime> {
     // Standalone context discovery has already walked the caller's lexical path.
     // Session identity and execution use the normalized workspace from here on.
     opts.cwd = workspace.cwd.clone();
-    let opened = factory.open(Arc::clone(&workspace), &opts).await?;
+    let opened = match factory.open(Arc::clone(&workspace), &opts).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            // The sandbox may have started before the open failed.
+            workspace.destroy_sandbox().await;
+            return Err(error);
+        }
+    };
     let OpenedSession {
         harness,
         native,
@@ -1588,47 +1569,95 @@ mod tests {
             credentials: None,
             models_store: None,
         });
-        load_custom_models_json(dir.path(), &models).unwrap();
+        load_custom_models_json(dir.path(), &models, &[]).unwrap();
 
-        let pinned = models.get_model("zai", "glm-5.3-flash").unwrap();
+        let pinned = models.model("zai", "glm-5.3-flash").unwrap();
         assert_eq!(pinned.context_window, 1_000_000);
         assert_eq!(pinned.max_tokens, 65_536);
         assert!(pinned.reasoning);
 
-        let snake = models.get_model("zai", "snake-model").unwrap();
+        let snake = models.model("zai", "snake-model").unwrap();
         assert_eq!(snake.name, "Snake model");
         assert_eq!(snake.context_window, 512_000);
         assert_eq!(snake.max_tokens, 32_768);
         assert!(snake.reasoning);
 
         // Invalid optional values are ignored, and entries without a string id are skipped.
-        let wrong_types = models.get_model("zai", "wrong-types").unwrap();
+        let wrong_types = models.model("zai", "wrong-types").unwrap();
         assert_eq!(wrong_types.name, "wrong-types");
         assert_eq!(wrong_types.context_window, 128_000);
         assert_eq!(wrong_types.max_tokens, 16_384);
         assert!(!wrong_types.reasoning);
-        assert!(models.get_model("zai", "").is_none());
+        assert!(models.model("zai", "").is_none());
 
         // String entries keep the listing defaults.
-        let plain = models.get_model("zai", "plain-model").unwrap();
+        let plain = models.model("zai", "plain-model").unwrap();
         assert_eq!(plain.context_window, 128_000);
     }
 
     #[test]
-    fn native_efforts_follow_the_model() {
-        let all = ["off", "low", "high"];
-        let mut model = loop_ai::providers::soket_seed_models().remove(0);
-        assert_eq!(native_efforts(Some(&model), &all), ["off", "low", "high"]);
+    fn models_json_overrides_matching_settings_models_and_keeps_other_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            models_json_path(dir.path()),
+            serde_json::json!({
+                "providers": [{"id": "gateway", "baseUrl": "http://localhost/v1",
+                    "models": [{"id": "override", "reasoning": false}]}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entry: crate::config::CustomProviderEntry = serde_json::from_value(serde_json::json!({
+            "id": "gateway", "name": "Gateway", "baseUrl": "http://localhost/v1",
+            "models": [
+                {"id": "override", "reasoning": true, "thinkingFormat": "zai"},
+                {"id": "keep", "reasoning": true, "thinkingFormat": "zai"}
+            ]
+        }))
+        .unwrap();
+        let models = Models::new();
+        models.set_provider(entry.provider());
+        load_custom_models_json(dir.path(), &models, &[entry]).unwrap();
+        assert!(!models.model("gateway", "override").unwrap().reasoning);
+        let kept = models.model("gateway", "keep").unwrap();
+        assert!(kept.reasoning);
+        assert_eq!(
+            kept.compat.unwrap().thinking_format,
+            Some(loop_ai::ThinkingFormat::Zai)
+        );
+    }
+}
 
-        model.thinking_level_map = Some(std::collections::HashMap::from([(
-            loop_ai::ModelThinkingLevel::High,
-            None,
-        )]));
-        assert_eq!(native_efforts(Some(&model), &all), ["off", "low"]);
+#[cfg(test)]
+mod models_json_metadata_tests {
+    use super::parse_model_spec;
 
-        model.reasoning = false;
-        assert_eq!(native_efforts(Some(&model), &all), ["off"]);
-        assert_eq!(native_efforts(None, &all), ["off", "low", "high"]);
+    #[test]
+    fn models_json_reads_supports_metadata_in_both_spellings() {
+        let metadata = |value: serde_json::Value| {
+            let spec = parse_model_spec(&value, "m");
+            loop_ai::resolve_compat("https://gateway.example.com/v1", spec.compat.as_ref())
+                .supports_metadata
+        };
+        assert!(metadata(
+            serde_json::json!({"id": "m", "supportsMetadata": true})
+        ));
+        assert!(metadata(
+            serde_json::json!({"id": "m", "supports_metadata": true})
+        ));
+        assert!(!metadata(
+            serde_json::json!({"id": "m", "supportsMetadata": false})
+        ));
+        assert!(!metadata(serde_json::json!({"id": "m"})));
+        // Soket's detected default can be turned off.
+        let spec = parse_model_spec(
+            &serde_json::json!({"id": "m", "supportsMetadata": false}),
+            "m",
+        );
+        assert!(
+            !loop_ai::resolve_compat("https://api.soket.ai/v1", spec.compat.as_ref())
+                .supports_metadata
+        );
     }
 }
 

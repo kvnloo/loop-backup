@@ -32,6 +32,21 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// The id in decision records and the S4 `policy` block: `read_files`,
+    /// `write_files`, `shell`, `web_fetch`, `web_search`, `mcp:<server>` or
+    /// `other`.
+    pub fn id(&self) -> String {
+        match self {
+            Self::ReadFiles => "read_files".into(),
+            Self::WriteFiles => "write_files".into(),
+            Self::Shell => "shell".into(),
+            Self::WebFetch => "web_fetch".into(),
+            Self::WebSearch => "web_search".into(),
+            Self::Mcp(server) => format!("mcp:{server}"),
+            Self::Other => "other".into(),
+        }
+    }
+
     /// The name in notices and refusals.
     pub fn label(&self) -> String {
         match self {
@@ -87,6 +102,11 @@ pub enum Scope {
     ReadOnlyCommands,
     /// MCP tools their server marks read-only (`readOnlyHint`).
     ReadOnlyHint,
+    /// Calls whose `path` resolves inside the Session's folder (its cwd,
+    /// not the git root above it), symlinks and `..` followed. A missing
+    /// `path` is the cwd for the search tools; `read` must name one. For
+    /// reads under a tool lock.
+    InsideCwd,
 }
 
 impl Scope {
@@ -94,7 +114,14 @@ impl Scope {
     pub fn contains(&self, call: &Call) -> bool {
         match self {
             Self::Workspace => {
-                call.inside_workspace && call.path().is_some_and(|path| !protected(path))
+                call.inside_workspace
+                    && call.path().is_some_and(|path| {
+                        !protected(
+                            &call.paths,
+                            &call.cwd.join(path).to_string_lossy(),
+                            &call.workspace,
+                        )
+                    })
             }
             Self::ReadOnlyCommands => {
                 call.tool == "bash"
@@ -105,6 +132,18 @@ impl Scope {
                         .is_some_and(read_only_command)
             }
             Self::ReadOnlyHint => call.kind == ToolKind::Read,
+            Self::InsideCwd => {
+                let path = match call.path() {
+                    Some(path) => path,
+                    None if call.tool == "read" => return false,
+                    None => ".",
+                };
+                let target = call.cwd.join(path);
+                match &call.confinement {
+                    Some(confined) => confined.allows_in(&call.paths, &target),
+                    None => super::tool_lock::inside_folder_in(&call.paths, &target, &call.cwd),
+                }
+            }
         }
     }
 }
@@ -117,21 +156,48 @@ impl Scope {
             Self::Workspace => matches!(call.tool.as_str(), "write" | "edit"),
             Self::ReadOnlyCommands => call.tool == "bash",
             Self::ReadOnlyHint => self.contains(call),
+            // The path is not known before the call.
+            Self::InsideCwd => true,
         }
     }
 }
 
 /// Paths `accept-edits` still asks about: version control, Loop's own
-/// settings and environment files.
-fn protected(path: &str) -> bool {
+/// settings and environment files. Both the path as written and the path
+/// it resolves to (symlinks followed) are checked, ignoring case, since
+/// macOS and Windows disks ignore case (`.GIT` is `.git`).
+fn protected(paths: &super::paths::PathFacts, path: &str, workspace: &std::path::Path) -> bool {
     use std::path::{Component, Path};
-    let path = Path::new(path);
-    path.components()
-        .any(|c| matches!(c, Component::Normal(name) if name == ".git" || name == ".loop"))
-        || path
+    let check = |path: &Path| {
+        path.components().any(|c| {
+            matches!(c, Component::Normal(name)
+                if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".loop"))
+        }) || path
             .file_name()
             .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with(".env"))
+            .is_some_and(|n| n.to_ascii_lowercase().starts_with(".env"))
+    };
+    let written = Path::new(path);
+    // An absolute path counts only below the workspace, as the resolved
+    // path does: a workspace under `~/.loop` or a `.git` directory is not
+    // protected as a whole.
+    if check(written.strip_prefix(workspace).unwrap_or(written)) {
+        return true;
+    }
+    use super::policy::Resolved;
+    match super::policy::resolve(paths, &workspace.join(written)) {
+        // Only the part below the workspace counts: a workspace that
+        // itself sits under a `.git` directory is not protected.
+        Resolved::Path(real) => {
+            let root = match super::policy::resolve(paths, workspace) {
+                Resolved::Path(root) => root,
+                Resolved::Gone => std::path::PathBuf::new(),
+                Resolved::Unknown => return true,
+            };
+            check(real.strip_prefix(&root).unwrap_or(&real))
+        }
+        Resolved::Gone | Resolved::Unknown => true,
+    }
 }
 
 /// The state of one Capability: `state`, or `within`'s state for calls in
@@ -182,10 +248,35 @@ impl Setting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permissions::PathFacts;
     use serde_json::json;
 
     fn call(tool: &str) -> Call {
         Call::new(tool, json!({}), "/ws")
+    }
+
+    #[test]
+    fn a_workspace_under_a_protected_name_is_not_protected() {
+        let base = tempfile::tempdir().unwrap();
+        for dir in [".loop/worktrees/ws", ".git/ws"] {
+            let ws = base.path().join(dir);
+            std::fs::create_dir_all(&ws).unwrap();
+            let abs = ws.join("src/main.rs");
+            assert!(
+                !protected(&PathFacts::runtime_host(), &abs.to_string_lossy(), &ws),
+                "{dir}"
+            );
+            assert!(
+                !protected(&PathFacts::runtime_host(), "src/main.rs", &ws),
+                "{dir}"
+            );
+            assert!(protected(
+                &PathFacts::runtime_host(),
+                &ws.join(".git/config").to_string_lossy(),
+                &ws
+            ));
+            assert!(protected(&PathFacts::runtime_host(), ".env", &ws));
+        }
     }
 
     #[test]

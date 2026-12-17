@@ -72,9 +72,13 @@ Context files are loaded automatically from the agent dir, `~/.claude/CLAUDE.md`
 
 ## Slash commands (highlights)
 
-`/theme`, `/sandbox`, `/model`, `/settings`, `/login`, `/logout`, `/websearch`, `/new`, `/review`, `/compact`, `/sessions`, `/resume`, `/name`, `/export`, `/import`, `/tree`, `/fork`, `/clone`, `/trust`, `/reload`, `/skills`, `/changelog`, `/hotkeys`, `/help`, `/quit`, plus `/skill:name` and prompt templates.
+`/theme`, `/sandbox`, `/model`, `/scoped-models`, `/effort`, `/default`, `/ttfb`, `/permissions`, `/plan`, `/settings`, `/login`, `/logout`, `/websearch`, `/mcp`, `/new`, `/review`, `/compact`, `/sessions`, `/resume`, `/session`, `/name`, `/copy`, `/export`, `/import`, `/tree`, `/fork`, `/clone`, `/trust`, `/reload`, `/skills`, `/changelog`, `/hotkeys`, `/help`, `/quit`, plus `/skill:name` and prompt templates. Build-dependent: `/usage` (default build), `/tracing` (`telemetry` feature, on by default), `/workflow` (`orchestration` feature).
 
 `/changelog` shows the notes published with this version's GitHub release. It needs network access; a build from source that isn't a release has none and says so.
+
+## MCP server mode
+
+`loop --serve-mcp` starts Loop as an MCP server (streamable HTTP) instead of the chat. `--mcp-host` sets the interface (default `127.0.0.1`), `--mcp-port` the port (default `3100`), and `--mcp-token <token>` requires `Authorization: Bearer <token>` on every request; a non-loopback `--mcp-host` requires a token. Tool calls are judged by the [permission mode](../../docs/permissions.md), and with nobody to ask, calls that need approval are refused unless you pass `--permission-mode full-access`.
 
 ## Sessions
 
@@ -113,7 +117,7 @@ Type `!ls -la` (or any shell command) to run it in the current sandbox/host envi
 |----------|--------|
 | `enter` | Send |
 | `shift+enter` / `ctrl+j` | New line |
-| `escape` | Interrupt |
+| `escape` | Interrupt; twice quickly when idle: open `/tree` (setting `doubleEscapeAction`, see [configuration](../../docs/configuration.md)) |
 | `ctrl+c` | Clear (twice quits) |
 | `ctrl+l` | Model picker |
 | `ctrl+p` | Cycle models |
@@ -130,6 +134,20 @@ See `/hotkeys`. Override in `keybindings.json`.
 Ship `dark` and `light`. Custom JSON themes use the same color tokens. Change with `/theme name` or `settings.theme`.
 
 ## Sandbox
+
+### macOS
+
+`/sandbox local` uses Seatbelt partial isolation, with shell networking off by
+default. Commands may write the project, private sandbox temp directory and configured
+`sandbox.allowWrite` paths. File tools enforce write and secret-path restrictions
+too. Agent credentials, Runtime state/control sockets and common credential
+folders remain denied even under broad grants. Use `sandbox.allowWrite: ["~/.cargo"]`
+for Rust cache writes; add `~/.rustup` if rustup needs installation writes.
+`--full` and Linux runtime flags are unavailable. `/sandbox status` shows the
+runtime, isolation, shell networking and writable paths. Host web/MCP services
+are separate capabilities. See [the boundary](../../docs/design/macos-sandbox.md).
+
+### Linux
 
 `/sandbox` / `/sandbox status` — boxed status (on/off, kind, runtime; not sent to the model)  
 `/sandbox off` — host tools  
@@ -186,7 +204,7 @@ In `ask` mode (the default), `write` / `edit` / `bash` pause for approval, per `
 
 - **`read`, `write`, `edit`, `bash`:** files and the shell, under the permission mode.
 - **`grep`, `glob`, `ls`:** search file contents, find files by pattern, and list a directory. They only read, so every mode runs them without asking. `grep` and `glob` respect `.gitignore` and skip hidden files unless the call asks for them; output stops at 500 lines with a truncated note.
-- **`todo`:** the model's checklist for multi-step work. Each update shows in the transcript as a checklist (`☐` pending, `◼` in progress, `✔` done). The checklist is part of the session, so `/resume`, `/fork` and `/clone` keep it.
+- **`todo`:** the model's checklist for multi-step work. The checklist shows live under the transcript and updates in place (`☐` pending, `◼` in progress, `✔` done); when the turn ends it lands in the transcript once, so a five-step task shows one checklist, not five. The checklist is part of the session, so `/resume`, `/fork` and `/clone` keep it.
 
 ## Web tools
 
@@ -258,6 +276,23 @@ loop [--provider soket] [--model qwen3-30b] [--theme dark]
      [--permission-mode read-only|ask|accept-edits|full-access]
 loop config
 ```
+
+| Flag | Purpose |
+|---|---|
+| `--provider <id>`, `--model <id>`, `--theme <name>` | Provider, model and theme for this run |
+| `--system-prompt <text>`, `--append-system-prompt <text>` | Replace the system prompt, or append to it |
+| `-c`, `--no-context-files` | Don't load `AGENTS.md` / `CLAUDE.md` context files |
+| `--resume [<id>]`, `--continue` | Resume a session by id (no id opens the picker), or the most recent one in this folder |
+| `--no-web` | Run without the `web_search` and `web_fetch` tools |
+| `--cwd <dir>` | Working directory |
+| `--connect <socket\|ws://…>`, `--token-file <file>` | Connect to a particular Runtime by socket path or authenticated WebSocket URL; `--token-file` (or `LOOP_RUNTIME_TOKEN`) supplies the WebSocket token. See [the Runtime](../../docs/runtime.md) |
+| `--permission-mode <mode>` | `read-only`, `ask` (default), `accept-edits` or `full-access`; see [permissions](../../docs/permissions.md) |
+| `--print "<prompt>"`, `--output-format text\|json\|stream-json` | One prompt, then exit; see [print mode](../../docs/print-mode.md) |
+| `--trace-name`, `--trace-tag`, `--trace-metadata`, `--trace-session`, `--trace-env`, `--trace-parent` | Langfuse trace labels for `--print` runs (`telemetry` feature) |
+| `--serve-mcp`, `--mcp-host`, `--mcp-port`, `--mcp-token` | Run as an MCP server; see [MCP server mode](#mcp-server-mode) |
+| `--debug` | Write verbose session logs (same as `LOOP_DEBUG=1`) |
+
+Subcommands: `loop config` (config directory paths), `loop version`, `loop update [--check] [--version <v>] [--force]`, `loop rollback`, `loop uninstall`, `loop usage` (default build), `loop runtime start|stop|restart|status` and `loop session list|new|attach|close` (see [the Runtime](../../docs/runtime.md)).
 
 ## Tests
 

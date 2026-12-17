@@ -8,7 +8,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT
 use serde_json::{json, Value};
 
 use crate::api::detect_compat::resolve_compat;
-use crate::api::sse::{send_request, StreamFail};
+use crate::api::sse::{send_request, stream_error, StreamFail};
 use crate::api::transform_messages::transform_messages;
 use crate::auth::ModelAuth;
 use crate::models::ApiAdapter;
@@ -195,11 +195,24 @@ async fn run_stream(
     let mut response = send_request(&client, &url, headers.clone(), &payload, &options).await?;
     // Some OpenAI-compatible servers reject reasoning parameters for models
     // they serve. Retry once without them and remember the model.
-    if reasoning.is_some() && matches!(response.status().as_u16(), 400 | 422) {
+    let sent_reasoning = [
+        "reasoning_effort",
+        "reasoning",
+        "thinking",
+        "enable_thinking",
+    ]
+    .iter()
+    .any(|field| payload.get(field).is_some())
+        || payload
+            .get("chat_template_kwargs")
+            .and_then(|kwargs| kwargs.get("enable_thinking"))
+            .is_some();
+    let status = response.status().as_u16();
+    if sent_reasoning && matches!(status, 400 | 422) {
         let body = super::sse::error_body(response, &options).await?;
         if !rejects_reasoning(&body) {
             return Err(StreamFail {
-                message: crate::utils::summarize_http_error(400, &body),
+                message: crate::utils::summarize_http_error(status, &body),
                 aborted: false,
             });
         }
@@ -254,7 +267,7 @@ async fn run_stream(
 
     let mut event_stream = super::sse::tracked_events(response, &options);
     let mut completed = false;
-    loop {
+    let stream_failure = loop {
         let next = if let Some(token) = &cancel {
             tokio::select! {
                 biased;
@@ -270,26 +283,10 @@ async fn run_stream(
         } else {
             event_stream.next().await
         };
-        let Some(event) = next else { break };
+        let Some(event) = next else { break None };
         let event = match event {
             Ok(event) => event,
-            Err(error) => {
-                partial.stop_reason = StopReason::Error;
-                partial.error_message = Some(error);
-                close_open_blocks(
-                    &mut partial,
-                    &mut text_index,
-                    &mut thinking_index,
-                    &mut tool_map,
-                    &mut tool_args,
-                    &handle,
-                );
-                handle.push(AssistantMessageEvent::Error {
-                    reason: StopReason::Error,
-                    error: partial,
-                });
-                return Ok(());
-            }
+            Err(error) => break Some(error),
         };
         let data = event.data.trim();
         if data.is_empty() {
@@ -297,7 +294,7 @@ async fn run_stream(
         }
         if data == "[DONE]" {
             completed = true;
-            break;
+            break None;
         }
 
         let chunk: Value = match serde_json::from_str(data) {
@@ -321,9 +318,27 @@ async fn run_stream(
 
         let choices = chunk
             .get("choices")
-            .and_then(|c| c.as_array())
-            .cloned()
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
             .unwrap_or_default();
+        let error = &chunk["error"];
+        let error_finish = choices
+            .iter()
+            .any(|choice| choice["finish_reason"] == "error");
+        if !error.is_null() || error_finish {
+            partial.raw_stop_reason = error_finish.then(|| "error".into());
+            let detail = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty())
+                .unwrap_or("the response failed");
+            let message = match error["code"].as_u64() {
+                Some(status @ 400..=599) => stream_error(status as u16, detail),
+                _ => format!("model stream error: {detail}"),
+            };
+            break Some(message);
+        }
 
         for choice in choices {
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
@@ -480,15 +495,18 @@ async fn run_stream(
                 }
             }
         }
-    }
+    };
 
-    if !completed && finish_reason.is_none()
-        || tool_args
-            .values()
-            .any(|raw| serde_json::from_str::<Value>(raw).is_err())
-    {
+    let failure = stream_failure.or_else(|| {
+        let incomplete = (!completed && finish_reason.is_none())
+            || tool_args
+                .values()
+                .any(|raw| serde_json::from_str::<Value>(raw).is_err());
+        incomplete.then(|| "incomplete model response or invalid tool arguments".into())
+    });
+    if let Some(message) = failure {
         partial.stop_reason = StopReason::Error;
-        partial.error_message = Some("incomplete model response or invalid tool arguments".into());
+        partial.error_message = Some(message);
         close_open_blocks(
             &mut partial,
             &mut text_index,
@@ -792,20 +810,25 @@ fn build_payload(
 
     apply_reasoning(&mut payload, model, compat, reasoning);
 
-    let mut metadata = options
-        .metadata
-        .as_ref()
-        .map(|m| {
-            m.iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<serde_json::Map<String, Value>>()
-        })
-        .unwrap_or_default();
-    if let Some(session_id) = &options.session_id {
-        metadata.insert("session_id".into(), json!(session_id));
-    }
-    if !metadata.is_empty() {
-        payload["metadata"] = Value::Object(metadata);
+    // `metadata` is a Soket-side extension; strict servers reject unknown
+    // fields (Z.ai answers 400 "Invalid API parameter"), so it is only sent
+    // where the endpoint is known to accept it.
+    if compat.supports_metadata {
+        let mut metadata = options
+            .metadata
+            .as_ref()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<serde_json::Map<String, Value>>()
+            })
+            .unwrap_or_default();
+        if let Some(session_id) = &options.session_id {
+            metadata.insert("session_id".into(), json!(session_id));
+        }
+        if !metadata.is_empty() {
+            payload["metadata"] = Value::Object(metadata);
+        }
     }
 
     Ok(payload)
@@ -817,6 +840,13 @@ fn apply_reasoning(
     compat: &ResolvedOpenAICompletionsCompat,
     reasoning: Option<ThinkingLevel>,
 ) {
+    if reasoning.is_none()
+        && model.reasoning
+        && compat.thinking_format == ThinkingFormat::Zai
+        && !reasoning_rejected(model)
+    {
+        payload["thinking"] = json!({ "type": "disabled" });
+    }
     let Some(level) = reasoning else { return };
     if !model.reasoning && !compat.supports_reasoning_effort {
         return;
@@ -873,8 +903,28 @@ fn model_key(model: &Model) -> String {
     format!("{}/{}", model.provider, model.id)
 }
 
+/// Lock the learned rejections. When a thread panicked holding the lock, the
+/// list is cleared through the guard (written, never read) and the poison is
+/// cleared: the rejections are forgotten and learned again on the next
+/// rejection, which costs one extra request.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "cache reset: the poisoned list is cleared, never read"
+)]
+fn rejected_models() -> std::sync::MutexGuard<'static, Vec<String>> {
+    match REASONING_REJECTED.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            guard.clear();
+            REASONING_REJECTED.clear_poison();
+            guard
+        }
+    }
+}
+
 fn mark_reasoning_rejected(model: &Model) {
-    let mut rejected = REASONING_REJECTED.lock().unwrap_or_else(|p| p.into_inner());
+    let mut rejected = rejected_models();
     let key = model_key(model);
     if !rejected.contains(&key) {
         rejected.push(key);
@@ -884,10 +934,13 @@ fn mark_reasoning_rejected(model: &Model) {
 /// Whether `model`'s server rejected reasoning parameters earlier in this
 /// process. Requests for it are then sent without them.
 pub fn reasoning_rejected(model: &Model) -> bool {
-    REASONING_REJECTED
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .contains(&model_key(model))
+    rejected_models().contains(&model_key(model))
+}
+
+/// Forget a learned rejection after a model's endpoint or thinking format changes.
+pub fn clear_reasoning_rejection(model: &Model) {
+    let key = model_key(model);
+    rejected_models().retain(|rejected| rejected != &key);
 }
 
 /// Whether an error body says a reasoning parameter is not supported.
@@ -1016,5 +1069,127 @@ fn convert_message(
             }
             Ok(Some(out))
         }
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    use crate::api::detect_compat::resolve_compat;
+    use crate::providers::soket_seed_models;
+    use crate::types::OpenAICompletionsCompat;
+
+    fn payload_for(base_url: &str) -> Value {
+        let mut model = soket_seed_models()[0].clone();
+        model.base_url = base_url.into();
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        let messages = vec![Message::user_text("hi")];
+        let options = StreamOptions {
+            session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let compat = resolve_compat(base_url, None);
+        build_payload(&model, &context, &messages, &options, &compat, None)
+            .map_err(|e| e.message)
+            .expect("payload builds")
+    }
+
+    /// Like `payload_for`, but resolves compat the way the stream path does:
+    /// from the model's base URL and its own `compat` override.
+    fn payload_with_override(base_url: &str, supports_metadata: Option<bool>) -> Value {
+        let mut model = soket_seed_models()[0].clone();
+        model.base_url = base_url.into();
+        model.compat = Some(OpenAICompletionsCompat {
+            supports_metadata,
+            ..Default::default()
+        });
+        let context = Context {
+            system_prompt: None,
+            messages: vec![],
+            tools: None,
+        };
+        let messages = vec![Message::user_text("hi")];
+        let options = StreamOptions {
+            session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let compat = resolve_compat(&model.base_url, model.compat.as_ref());
+        build_payload(&model, &context, &messages, &options, &compat, None)
+            .map_err(|e| e.message)
+            .expect("payload builds")
+    }
+
+    #[test]
+    fn the_soket_base_url_constant_sends_metadata() {
+        let payload = payload_for(crate::providers::SOKET_BASE_URL);
+        assert_eq!(payload["metadata"]["session_id"], json!("sess-1"));
+    }
+
+    #[test]
+    fn a_per_model_override_wins_over_the_base_url() {
+        // A gateway that accepts `metadata` can opt in.
+        let on = payload_with_override("https://gateway.example.com/v1", Some(true));
+        assert_eq!(on["metadata"]["session_id"], json!("sess-1"));
+        // A Soket model can opt out.
+        let off = payload_with_override(crate::providers::SOKET_BASE_URL, Some(false));
+        assert!(off.get("metadata").is_none());
+        // `None` keeps the detected default for the URL.
+        let soket = payload_with_override(crate::providers::SOKET_BASE_URL, None);
+        assert_eq!(soket["metadata"]["session_id"], json!("sess-1"));
+        let other = payload_with_override("https://gateway.example.com/v1", None);
+        assert!(other.get("metadata").is_none());
+    }
+
+    #[test]
+    fn metadata_is_sent_only_where_supported() {
+        // Soket accepts (and expects) the session-affinity metadata object.
+        let soket = payload_for("https://api.soket.ai/v1");
+        assert_eq!(soket["metadata"]["session_id"], json!("sess-1"));
+
+        // Z.ai rejects unknown fields with HTTP 400 "Invalid API parameter".
+        let zai = payload_for("https://api.z.ai/api/paas/v4");
+        assert!(zai.get("metadata").is_none());
+
+        // So does every other non-Soket endpoint by default.
+        assert!(payload_for("https://api.openai.com/v1")
+            .get("metadata")
+            .is_none());
+    }
+}
+
+#[cfg(test)]
+mod poison_tests {
+    use super::*;
+    use crate::providers::soket_seed_models;
+
+    #[test]
+    fn a_poisoned_rejection_list_is_forgotten_not_read() {
+        let mut model = soket_seed_models()[0].clone();
+        model.id = "poison-test-model".into();
+        mark_reasoning_rejected(&model);
+        assert!(reasoning_rejected(&model));
+
+        let _ = std::thread::spawn(|| {
+            let _guard = REASONING_REJECTED.lock().unwrap();
+            panic!("poison the lock for a test");
+        })
+        .join();
+        // No `is_poisoned()` check here: tests run in parallel, and another
+        // test's `reasoning_rejected()` call may clear the poison (and the
+        // list) first. The next assertion holds either way.
+
+        assert!(
+            !reasoning_rejected(&model),
+            "the poisoned list must be cleared, not read"
+        );
+        assert!(!REASONING_REJECTED.is_poisoned());
+        mark_reasoning_rejected(&model);
+        assert!(reasoning_rejected(&model));
+        clear_reasoning_rejection(&model);
+        assert!(!reasoning_rejected(&model));
     }
 }

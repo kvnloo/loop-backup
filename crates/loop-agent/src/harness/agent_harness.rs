@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -12,12 +12,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_loop::run_agent_loop;
 use crate::harness::compaction::{
-    estimate_tokens, generate_branch_summary_fallback, generate_summary_fallback,
-    prepare_compaction, CompactionSettings,
+    compaction_details, context_entry_ids, estimate_tokens, generate_branch_summary_fallback,
+    prepare_compaction, summarize, summary_input_limit, usage_valid_from, AutoCompactionError,
+    CompactionSettings, CompactionTrigger, PendingTurnWrites, TurnCompactor,
 };
 use crate::harness::hooks::{HarnessHookEvent, HookRegistry};
 use crate::harness::prompt_templates::format_prompt_template_invocation;
-use crate::harness::sandbox::{Sandbox, SandboxInfo, SandboxMode, SandboxStatus};
+use crate::harness::sandbox::{SandboxInfo, SandboxMode, SandboxStatus, Workspace};
 use crate::harness::session::types::{PendingSessionWrite, Session, SessionTreeEntry};
 use crate::harness::skills::format_skill_invocation;
 use crate::harness::system_prompt::format_skills_for_system_prompt;
@@ -30,7 +31,7 @@ use crate::stream_fn::{stream_fn_from_models, StreamFn};
 use crate::types::{
     AfterToolCallContext, AfterToolCallResult, AgentContext, AgentEvent, AgentEventSink,
     AgentLoopConfig, AgentMessage, AgentThinkingLevel, AgentTool, BeforeToolCallContext,
-    BeforeToolCallResult, PromptInput, QueueMode, RunLabels, ToolExecutionMode,
+    BeforeToolCallResult, LoopCompaction, PromptInput, QueueMode, RunLabels, ToolExecutionMode,
 };
 
 type BeforeToolHook = Arc<
@@ -97,13 +98,18 @@ pub struct TurnSnapshot {
 /// Whether a tool is offered to the model ([`AgentHarness::set_tool_filter`]).
 pub type ToolFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// Called once a prompted turn's tree writes are done, with the write that
+/// failed, if any. See [`AgentHarness::prompt_then_written`].
+pub type TurnWritten = Box<dyn FnOnce(Option<&crate::harness::types::SessionError>) + Send>;
+
 /// Agent harness.
 pub struct AgentHarness {
-    #[allow(dead_code)]
     models: Arc<Models>,
     stream_fn: StreamFn,
     session: Arc<tokio::sync::Mutex<Session>>,
     host_env: Arc<dyn ExecutionEnv>,
+    session_environment: parking_lot::RwLock<Option<std::collections::BTreeMap<String, String>>>,
+    tool_env_policy: parking_lot::RwLock<super::ToolEnvPolicy>,
     model: RwLock<Option<Model>>,
     thinking_level: RwLock<AgentThinkingLevel>,
     /// Synchronous lock: `tools_snapshot` runs inside the MCP server factory on a
@@ -119,7 +125,7 @@ pub struct AgentHarness {
     stream_options: RwLock<SimpleStreamOptions>,
     sandbox: RwLock<SandboxMode>,
     phase: Mutex<AgentHarnessPhase>,
-    pending_writes: Arc<Mutex<Vec<PendingSessionWrite>>>,
+    pending_writes: Arc<Mutex<PendingTurnWrites>>,
     steering: Arc<Mutex<VecDeque<AgentMessage>>>,
     follow_up: Arc<Mutex<VecDeque<AgentMessage>>>,
     next_turn: Mutex<VecDeque<AgentMessage>>,
@@ -134,6 +140,8 @@ pub struct AgentHarness {
     turns_in_flight: std::sync::atomic::AtomicUsize,
     settled: Notify,
     compaction_settings: RwLock<CompactionSettings>,
+    /// Compaction entries turns wrote since [`AgentHarness::take_turn_compactions`].
+    turn_compactions: AtomicU64,
     tool_execution: Mutex<ToolExecutionMode>,
     before_tool_call: Mutex<Option<BeforeToolHook>>,
     after_tool_call: Mutex<Option<AfterToolHook>>,
@@ -158,6 +166,8 @@ impl AgentHarness {
             stream_fn,
             session: Arc::new(tokio::sync::Mutex::new(options.session)),
             host_env: options.host_env,
+            session_environment: parking_lot::RwLock::new(None),
+            tool_env_policy: parking_lot::RwLock::new(super::ToolEnvPolicy::default()),
             model: RwLock::new(options.model),
             thinking_level: RwLock::new(AgentThinkingLevel::Off),
             tools: parking_lot::RwLock::new(options.tools),
@@ -169,7 +179,7 @@ impl AgentHarness {
             stream_options: RwLock::new(stream_options),
             sandbox: RwLock::new(options.sandbox),
             phase: Mutex::new(AgentHarnessPhase::Idle),
-            pending_writes: Arc::new(Mutex::new(Vec::new())),
+            pending_writes: Arc::new(Mutex::new(PendingTurnWrites::default())),
             steering: Arc::new(Mutex::new(VecDeque::new())),
             follow_up: Arc::new(Mutex::new(VecDeque::new())),
             next_turn: Mutex::new(VecDeque::new()),
@@ -182,6 +192,7 @@ impl AgentHarness {
             turns_in_flight: std::sync::atomic::AtomicUsize::new(0),
             settled: Notify::new(),
             compaction_settings: RwLock::new(CompactionSettings::default()),
+            turn_compactions: AtomicU64::new(0),
             tool_execution: Mutex::new(ToolExecutionMode::Parallel),
             before_tool_call: Mutex::new(None),
             after_tool_call: Mutex::new(None),
@@ -198,6 +209,11 @@ impl AgentHarness {
     /// (workflow shell tasks).
     pub fn set_bash_limits(&self, limits: crate::harness::tools::BashLimits) {
         *self.bash_limits.lock() = limits;
+    }
+
+    /// The bash time limits.
+    pub fn bash_limits(&self) -> crate::harness::tools::BashLimits {
+        *self.bash_limits.lock()
     }
 
     /// The hook registry, for hosts that emit their own events (tool gate).
@@ -287,6 +303,12 @@ impl AgentHarness {
         self.active_skill_names.write().await.clear();
 
         Ok(sid)
+    }
+
+    /// The current Session's active leaf entry id (one small read).
+    pub async fn session_head(&self) -> Result<Option<String>, AgentHarnessError> {
+        let reader = self.session.lock().await.reader();
+        reader.read_head().await.map_err(AgentHarnessError::Session)
     }
 
     /// The current Session's branches as `/tree` rows.
@@ -462,9 +484,31 @@ impl AgentHarness {
         *self.sandbox.write().await = mode;
     }
 
+    /// Replace the sandbox without destroying the previous one, which is
+    /// returned: it may be shared with other Sessions.
+    pub async fn replace_sandbox(&self, mode: SandboxMode) -> SandboxMode {
+        std::mem::replace(&mut *self.sandbox.write().await, mode)
+    }
+
     /// Disable sandbox and destroy the previous instance if any.
     pub async fn clear_sandbox(&self) {
         let prev = std::mem::replace(&mut *self.sandbox.write().await, SandboxMode::Disabled);
+        if let SandboxMode::Enabled { sandbox } = prev {
+            let _ = sandbox.destroy().await;
+        }
+    }
+
+    /// Disable and destroy the sandbox only when it would outlive this
+    /// process (a container); any other sandbox is left as it is.
+    pub async fn clear_sandbox_outliving_process(&self) {
+        let mut slot = self.sandbox.write().await;
+        let outlives =
+            matches!(&*slot, SandboxMode::Enabled { sandbox } if sandbox.outlives_process());
+        if !outlives {
+            return;
+        }
+        let prev = std::mem::replace(&mut *slot, SandboxMode::Disabled);
+        drop(slot);
         if let SandboxMode::Enabled { sandbox } = prev {
             let _ = sandbox.destroy().await;
         }
@@ -481,7 +525,7 @@ impl AgentHarness {
     /// Ensure sandbox ready when enabled.
     pub async fn ensure_sandbox_ready(
         &self,
-    ) -> Result<Option<Arc<dyn Sandbox>>, AgentHarnessError> {
+    ) -> Result<Option<Arc<dyn Workspace>>, AgentHarnessError> {
         let mode = self.sandbox.read().await.clone();
         match mode {
             SandboxMode::Disabled => Ok(None),
@@ -523,6 +567,54 @@ impl AgentHarness {
     /// Set thinking level.
     pub async fn set_thinking_level(&self, level: AgentThinkingLevel) {
         *self.thinking_level.write().await = level;
+    }
+
+    /// The thinking level the next turn starts with.
+    pub async fn thinking_level(&self) -> AgentThinkingLevel {
+        *self.thinking_level.read().await
+    }
+
+    /// The model registry the harness resolves models from.
+    pub fn models(&self) -> &Arc<Models> {
+        &self.models
+    }
+
+    /// Record a model or effort choice in the active Session's tree before
+    /// returning, also during a turn: a choice that was acknowledged must
+    /// survive a crash. A running turn's own entries are written after it,
+    /// so the choice lands before them on the branch; it is Session config,
+    /// not turn output, and stays when the turn is cancelled.
+    pub async fn record_config(&self, write: PendingSessionWrite) -> Result<(), AgentHarnessError> {
+        self.assert_not_shut_down()?;
+        let session = self.session.lock().await;
+        session
+            .store()
+            .append_entry(&session.metadata().id, write)
+            .await
+            .map_err(AgentHarnessError::Session)?;
+        Ok(())
+    }
+
+    /// The active Session's recorded model, effort, name and config revision.
+    pub async fn session_config(
+        &self,
+    ) -> Result<crate::harness::session::types::SessionConfigEntries, AgentHarnessError> {
+        let session = self.session.lock().await;
+        let reader = session.reader();
+        let head = reader
+            .read_head()
+            .await
+            .map_err(AgentHarnessError::Session)?;
+        let entries = reader
+            .read_entries(None)
+            .await
+            .map_err(AgentHarnessError::Session)?;
+        let mut config =
+            crate::harness::session::types::config_from_entries(&entries, head.as_deref());
+        if config.name.is_none() {
+            config.name = session.metadata().name.clone();
+        }
+        Ok(config)
     }
 
     /// Set native streaming deadline settings.
@@ -579,7 +671,7 @@ impl AgentHarness {
     }
 
     /// Get the current set of tools (cloned, async).
-    pub async fn get_tools(&self) -> Vec<AgentTool> {
+    pub async fn tools(&self) -> Vec<AgentTool> {
         self.tools.read().clone()
     }
 
@@ -670,7 +762,7 @@ impl AgentHarness {
     }
 
     /// Get resources (clone).
-    pub async fn get_resources(&self) -> AgentHarnessResources {
+    pub async fn resources(&self) -> AgentHarnessResources {
         self.resources.read().await.clone()
     }
 
@@ -795,6 +887,12 @@ impl AgentHarness {
         self.compaction_settings.read().await.clone()
     }
 
+    /// How many compaction entries turns wrote (automatic compaction) since
+    /// the last call. Each one counts in the Session revision.
+    pub fn take_turn_compactions(&self) -> u64 {
+        self.turn_compactions.swap(0, Ordering::AcqRel)
+    }
+
     /// Append a label to the session (immediate when idle, deferred during a turn).
     pub async fn append_label(&self, label: impl Into<String>) -> Result<(), AgentHarnessError> {
         let label = label.into();
@@ -892,16 +990,10 @@ impl AgentHarness {
     ) -> Result<CompactResult, AgentHarnessError> {
         self.acquire_idle_phase(AgentHarnessPhase::Compaction)
             .await?;
-
-        let result = self
-            .compact_inner(settings, custom_instructions)
-            .await
-            .inspect_err(|_e| {
-                self.release_to_idle();
-            });
-
-        self.release_to_idle();
-        result
+        // Back to idle however this ends, also when the caller drops it
+        // during the summary request.
+        let _idle = IdleOnDrop(self);
+        self.compact_inner(settings, custom_instructions).await
     }
 
     /// Aggregate session / token / cost statistics for `/session`.
@@ -955,6 +1047,37 @@ impl AgentHarness {
         settings: &CompactionSettings,
         custom_instructions: Option<&str>,
     ) -> Result<CompactResult, AgentHarnessError> {
+        let (result, write) = self
+            .prepare_compaction_inner(settings, custom_instructions)
+            .await?;
+        let session = self.session.lock().await;
+        session
+            .store()
+            .append_entry(&session.metadata().id, write)
+            .await
+            .map_err(AgentHarnessError::Session)?;
+        Ok(result)
+    }
+
+    /// Prepare a compaction without writing it (idle only): its summary and
+    /// the tree entry the caller commits itself.
+    pub async fn prepare_compaction(
+        &self,
+        custom_instructions: Option<&str>,
+    ) -> Result<(CompactResult, PendingSessionWrite), AgentHarnessError> {
+        let settings = self.compaction_settings.read().await.clone();
+        self.acquire_idle_phase(AgentHarnessPhase::Compaction)
+            .await?;
+        let _idle = IdleOnDrop(self);
+        self.prepare_compaction_inner(&settings, custom_instructions)
+            .await
+    }
+
+    async fn prepare_compaction_inner(
+        &self,
+        settings: &CompactionSettings,
+        custom_instructions: Option<&str>,
+    ) -> Result<(CompactResult, PendingSessionWrite), AgentHarnessError> {
         let ctx = {
             let session = self.session.lock().await;
             session
@@ -969,21 +1092,36 @@ impl AgentHarness {
         let prep = prepare_compaction(&ctx.messages, &llm, settings)
             .map_err(|e| AgentHarnessError::Compaction(e.to_string()))?;
 
-        let hook = self
-            .hooks
-            .emit(HarnessHookEvent::SessionBeforeCompact {
-                preparation_cut: prep.cut_index,
-                custom_instructions: custom_instructions.map(|s| s.to_string()),
-            })
-            .await;
-
-        if hook.cancel {
-            return Err(AgentHarnessError::Hook("compaction cancelled".into()));
+        let model = self.require_model().await?;
+        let options = self.stream_options.read().await.clone();
+        // `abort` cancels the summary request, as it cancels a turn.
+        let cancel = CancellationToken::new();
+        *self.cancel.lock() = Some(cancel.clone());
+        struct ClearCancel<'a>(&'a AgentHarness);
+        impl Drop for ClearCancel<'_> {
+            fn drop(&mut self) {
+                self.0.cancel.lock().take();
+            }
         }
-
-        let summary = hook
-            .summary
-            .unwrap_or_else(|| generate_summary_fallback(&prep.to_summarize));
+        let _clear = ClearCancel(self);
+        let (summary, usage) = summarize(
+            &self.hooks,
+            &self.stream_fn,
+            &model,
+            options,
+            &prep.to_summarize,
+            prep.cut_index,
+            custom_instructions,
+            summary_input_limit(&model, settings),
+            &cancel,
+        )
+        .await
+        .map_err(|e| match e {
+            AutoCompactionError::HookCancelled => {
+                AgentHarnessError::Hook("compaction cancelled".into())
+            }
+            other => AgentHarnessError::Compaction(other.to_string()),
+        })?;
 
         let branch = {
             let session = self.session.lock().await;
@@ -992,28 +1130,31 @@ impl AgentHarness {
                 .await
                 .map_err(AgentHarnessError::Session)?
         };
-        let first_kept_entry_id = first_kept_entry_id_for_cut(&branch, prep.cut_index);
-
-        {
-            let session = self.session.lock().await;
-            session
-                .store()
-                .append_entry(
-                    &session.metadata().id,
-                    PendingSessionWrite::Compaction {
-                        summary: summary.clone(),
-                        first_kept_entry_id,
-                        details: None,
-                    },
-                )
-                .await
-                .map_err(AgentHarnessError::Session)?;
-        }
-
-        Ok(CompactResult {
-            summary,
-            tokens_before,
-        })
+        let first_kept_entry_id = context_entry_ids(&branch).get(prep.cut_index).cloned();
+        let tokens_after =
+            crate::harness::compaction::estimate_agent_messages_tokens(&prep.retained)
+                .saturating_add(crate::harness::compaction::estimate_agent_messages_tokens(
+                    std::slice::from_ref(&crate::messages::create_compaction_summary_message(
+                        summary.clone(),
+                    )),
+                ));
+        let write = PendingSessionWrite::Compaction {
+            summary: summary.clone(),
+            first_kept_entry_id,
+            details: Some(compaction_details(
+                CompactionTrigger::Manual,
+                tokens_before,
+                tokens_after,
+                usage.as_ref(),
+            )),
+        };
+        Ok((
+            CompactResult {
+                summary,
+                tokens_before,
+            },
+            write,
+        ))
     }
 
     /// Navigate the session tree to a target entry (idle only).
@@ -1189,15 +1330,22 @@ impl AgentHarness {
 
     /// Create turn snapshot.
     pub async fn create_turn_state(&self) -> Result<TurnSnapshot, AgentHarnessError> {
+        Ok(self.turn_state().await?.0)
+    }
+
+    /// The turn snapshot and the branch entries its messages come from.
+    async fn turn_state(&self) -> Result<(TurnSnapshot, Vec<SessionTreeEntry>), AgentHarnessError> {
         let tool_env = self.tool_env().await?;
 
-        let ctx = {
+        // `build_context`, keeping the branch for automatic compaction.
+        let branch = {
             let session = self.session.lock().await;
             session
-                .build_context()
+                .read_branch()
                 .await
                 .map_err(AgentHarnessError::Session)?
         };
+        let ctx = crate::harness::session::types::default_context_from_entries(&branch);
 
         let resources = self.resources.read().await.clone();
         let all_tools = self.tools.read().clone();
@@ -1233,15 +1381,18 @@ impl AgentHarness {
             stream_options.base.session_id = Some(session.metadata().id.clone());
         }
 
-        Ok(TurnSnapshot {
-            messages: ctx.messages,
-            system_prompt,
-            model: self.require_model().await?,
-            thinking_level: *self.thinking_level.read().await,
-            tools,
-            stream_options,
-            tool_env,
-        })
+        Ok((
+            TurnSnapshot {
+                messages: ctx.messages,
+                system_prompt,
+                model: self.require_model().await?,
+                thinking_level: *self.thinking_level.read().await,
+                tools,
+                stream_options,
+                tool_env,
+            },
+            branch,
+        ))
     }
 
     /// Prompt the harness; returns last assistant message.
@@ -1250,7 +1401,22 @@ impl AgentHarness {
         input: impl Into<PromptInput>,
     ) -> Result<AgentMessage, AgentHarnessError> {
         self.assert_not_shut_down()?;
-        self.run_turn(Some(input.into())).await
+        self.run_turn(Some(input.into()), None).await
+    }
+
+    /// [`prompt`](Self::prompt), and call `written` once the turn's tree
+    /// writes are done: after the last `append_entry` and before the
+    /// `Settled` hooks run. Its argument is the tree write that failed, if
+    /// one did (then the prompt returns that failure too). Not called when
+    /// the prompt is refused before its turn starts (busy, no model, lost
+    /// lease).
+    pub async fn prompt_then_written(
+        &self,
+        input: impl Into<PromptInput>,
+        written: TurnWritten,
+    ) -> Result<AgentMessage, AgentHarnessError> {
+        self.assert_not_shut_down()?;
+        self.run_turn(Some(input.into()), Some(written)).await
     }
 
     /// Prompt with images.
@@ -1266,6 +1432,7 @@ impl AgentHarness {
     async fn run_turn(
         &self,
         input: Option<PromptInput>,
+        written: Option<TurnWritten>,
     ) -> Result<AgentMessage, AgentHarnessError> {
         // Fail before touching phase or session, so nothing is recorded for the prompt.
         self.require_model().await?;
@@ -1286,6 +1453,7 @@ impl AgentHarness {
             }
             *phase = AgentHarnessPhase::Turn;
         }
+        self.tool_env_policy.read().begin_turn();
         // Counted until this whole function ends, also if its future is
         // dropped: phase turns Idle before the `Settled` hooks run.
         let _in_flight = InFlight::enter(self);
@@ -1298,20 +1466,74 @@ impl AgentHarness {
 
         // Always release phase on exit so early failures (sandbox/session/hooks)
         // cannot leave the harness stuck in `Turn` with the CLI showing Working…
-        let result = self.run_turn_inner(input, token.clone()).await;
+        let mut result = self.run_turn_inner(input, token.clone()).await;
 
-        let writes = std::mem::take(&mut *self.pending_writes.lock());
+        let PendingTurnWrites {
+            writes,
+            first_kept,
+            shortened,
+            ..
+        } = self.pending_writes.lock().take();
         // Aborted turns should leave no session footprint so a follow-up prompt
         // (or UI "stop") behaves as if the turn never ran.
+        let mut write_error = None;
         if !token.is_cancelled() {
             let session = self.session.lock().await;
             let store = session.store();
             let sid = session.metadata().id.clone();
-            for w in writes {
-                if let Err(e) = store.append_entry(&sid, w).await {
-                    tracing::error!(session_id = %sid, "session write failed: {e}");
+            // Entry ids of the writes so far, for compactions that keep
+            // messages of this turn.
+            let mut written: Vec<String> = Vec::with_capacity(writes.len());
+            for (index, mut w) in writes.into_iter().enumerate() {
+                if let PendingSessionWrite::Compaction {
+                    first_kept_entry_id,
+                    details,
+                    ..
+                } = &mut w
+                {
+                    if let Some(&kept) = first_kept.get(&index) {
+                        *first_kept_entry_id = written.get(kept).cloned();
+                    }
+                    // Tool results of this turn it shortened, by entry id.
+                    if let (Some(writes), Some(details)) = (shortened.get(&index), details) {
+                        let mut ids: Vec<serde_json::Value> =
+                            details["shortened"].as_array().cloned().unwrap_or_default();
+                        ids.extend(
+                            writes
+                                .iter()
+                                .filter_map(|w| written.get(*w).cloned())
+                                .map(serde_json::Value::String),
+                        );
+                        details["shortened"] = serde_json::Value::Array(ids);
+                    }
+                }
+                let compaction = matches!(w, PendingSessionWrite::Compaction { .. });
+                match store.append_entry(&sid, w).await {
+                    Ok(entry) => {
+                        written.push(entry.id().to_string());
+                        if compaction {
+                            self.turn_compactions.fetch_add(1, Ordering::AcqRel);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::error!(session_id = %sid, "session write failed: {e}");
+                        // A turn the Session does not hold is not complete. Later
+                        // entries would hang off the wrong parent, so stop here.
+                        if result.is_ok() {
+                            write_error = Some(e);
+                        }
+                        break;
+                    }
                 }
             }
+        }
+        // The tree now holds the turn (or the write failed): tell the caller
+        // before user hooks can delay it.
+        if let Some(written) = written {
+            written(write_error.as_ref());
+        }
+        if let Some(e) = write_error {
+            result = Err(AgentHarnessError::Session(e));
         }
 
         *self.phase.lock() = AgentHarnessPhase::Idle;
@@ -1347,7 +1569,7 @@ impl AgentHarness {
             }
         }
         self.emit_progress("preparing turn…").await;
-        let snapshot = self.create_turn_state().await?;
+        let (snapshot, branch) = self.turn_state().await?;
         if token.is_cancelled() {
             return Err(AgentHarnessError::Other("aborted".into()));
         }
@@ -1430,6 +1652,29 @@ impl AgentHarness {
             })
         }));
 
+        let settings = self.compaction_settings.read().await.clone();
+        if settings.enabled {
+            let compactor = Arc::new(TurnCompactor::new(
+                Arc::clone(&self.stream_fn),
+                config.stream_options.clone(),
+                settings.clone(),
+                self.hooks.clone(),
+                Arc::clone(&self.pending_writes),
+                &branch,
+                snapshot.messages.len(),
+                &prompts,
+            ));
+            config.compaction = Some(LoopCompaction {
+                usage_valid_from: usage_valid_from(&branch, snapshot.messages.len()),
+                settings,
+                compact: Arc::new(move |request| {
+                    let compactor = Arc::clone(&compactor);
+                    Box::pin(async move { compactor.compact(request).await })
+                }),
+            });
+        }
+        drop(branch);
+
         let context = AgentContext {
             system_prompt: snapshot.system_prompt.clone(),
             messages: snapshot.messages.clone(),
@@ -1444,9 +1689,7 @@ impl AgentHarness {
             let subscribers = subscribers.clone();
             Box::pin(async move {
                 if let AgentEvent::MessageEnd { message } = &event {
-                    pending.lock().push(PendingSessionWrite::Message {
-                        message: message.clone(),
-                    });
+                    pending.lock().push_loop_message(message.clone());
                 }
                 tracing::debug!(event = event.type_name(), "agent event");
                 for sub in &subscribers {
@@ -1476,13 +1719,40 @@ impl AgentHarness {
         }
     }
 
+    /// The environment inherited by child Sessions and copies.
+    pub fn session_environment(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        self.session_environment.read().clone()
+    }
+
+    /// Bind tools and user commands to the opening Surface's environment.
+    pub fn set_session_environment(&self, env: Option<std::collections::BTreeMap<String, String>>) {
+        *self.session_environment.write() = env;
+    }
+
     /// Tool env that the current sandbox/host would provide (for rebuilding tools).
     /// Starts the sandbox if needed; needs no model.
     pub async fn tool_env(&self) -> Result<Arc<dyn ExecutionEnv>, AgentHarnessError> {
-        Ok(match self.ensure_sandbox_ready().await? {
+        let env = match self.ensure_sandbox_ready().await? {
             Some(sandbox) => sandbox.env(),
             None => Arc::clone(&self.host_env),
-        })
+        };
+        let policy = self.tool_env_policy();
+        Ok(super::SessionExecutionEnv::for_tools(
+            env,
+            self.session_environment.read().as_ref(),
+            &policy,
+        ))
+    }
+
+    /// Which variables tools and `!shell` do not receive.
+    pub fn tool_env_policy(&self) -> super::ToolEnvPolicy {
+        self.tool_env_policy.read().clone()
+    }
+
+    /// Replace the tool environment policy. Tools built earlier keep the policy
+    /// they were built with, so build them from the same policy.
+    pub fn set_tool_env_policy(&self, policy: super::ToolEnvPolicy) {
+        *self.tool_env_policy.write() = policy;
     }
 
     #[cfg(feature = "orchestration")]
@@ -1522,10 +1792,10 @@ impl AgentHarness {
             >,
         >,
     ) -> Result<loop_orchestration::workflow::WorkflowResult, AgentHarnessError> {
-        use crate::harness::orchestration::{
-            agent_worker::{AgentWorker, ShellWorker, WorkflowToolHooks},
-            WorkflowProgressEvent,
+        use crate::harness::orchestration::agent_worker::{
+            AgentWorker, ShellWorker, WorkflowToolHooks,
         };
+        use crate::harness::orchestration::WorkflowProgressEvent;
         use loop_orchestration::memory::bus::create_memory_bus;
         use loop_orchestration::memory::SharedMemory;
         use loop_orchestration::scheduler::{Scheduler, WorkerPool};
@@ -1563,7 +1833,7 @@ impl AgentHarness {
         if let Some(filter) = self.tool_filter.read().clone() {
             tools.retain(|t| filter(&t.name));
         }
-        let host_env = Arc::clone(&self.host_env);
+        let host_env = self.tool_env().await?;
         // Workflow tasks get the same tool checks as the chat.
         let hooks = WorkflowToolHooks {
             before: self.before_tool_call.lock().clone(),
@@ -1676,15 +1946,19 @@ impl AgentHarness {
 
         let scheduler = Scheduler::new(Arc::clone(&engine), pool, shared_memory, scheduler_config);
 
-        let result = scheduler
-            .run(&workflow_id)
-            .await
-            .map_err(|e| AgentHarnessError::Other(e.to_string()))?;
+        let cancel = self.cancel.lock().clone().unwrap_or_default();
+        let run = scheduler.run(&workflow_id);
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result,
+            _ = cancel.cancelled() => { scheduler.cancel(); run.await }
+        }
+        .map_err(|e| AgentHarnessError::Other(e.to_string()))?;
 
         let _ = self
             .hooks
             .emit(HarnessHookEvent::WorkflowCompleted {
-                workflow_id,
+                workflow_id: workflow_id.clone(),
                 success: result.success,
             })
             .await;
@@ -1713,6 +1987,17 @@ impl AgentHarness {
     ) -> Result<loop_orchestration::workflow::WorkflowResult, AgentHarnessError> {
         use loop_orchestration::planner::{LlmPlanner, Planner};
 
+        self.acquire_idle_phase(AgentHarnessPhase::Workflow).await?;
+        struct Phase<'a>(&'a AgentHarness);
+        impl Drop for Phase<'_> {
+            fn drop(&mut self) {
+                self.0.cancel.lock().take();
+                self.0.release_to_idle();
+            }
+        }
+        let _phase = Phase(self);
+        let cancel = CancellationToken::new();
+        *self.cancel.lock() = Some(cancel.clone());
         let model = self.require_model().await?;
         let planner = LlmPlanner::new(Arc::clone(&self.stream_fn), model);
 
@@ -1730,38 +2015,21 @@ impl AgentHarness {
             }
         });
 
-        let graph = planner
-            .decompose(goal, &ctx)
-            .await
-            .map_err(|e| AgentHarnessError::Other(e.to_string()))?;
-
-        self.start_workflow(graph, config, progress_tx).await
+        let graph = tokio::select! {
+            result = planner.decompose(goal, &ctx) => result.map_err(|e| AgentHarnessError::Other(e.to_string()))?,
+            _ = cancel.cancelled() => return Err(AgentHarnessError::Other("workflow cancelled".into())),
+        };
+        self.run_workflow_inner(graph, config, progress_tx).await
     }
 }
 
-/// Map a cut index in the built context messages back to the branch entry that
-/// produced that message. Mirrors the message-production order of
-/// `default_context_from_entries`.
-fn first_kept_entry_id_for_cut(entries: &[SessionTreeEntry], cut_index: usize) -> Option<String> {
-    let mut producer_ids: Vec<&str> = Vec::new();
-    for e in entries {
-        match e {
-            SessionTreeEntry::Message { .. } | SessionTreeEntry::BranchSummary { .. } => {
-                producer_ids.push(e.id());
-            }
-            SessionTreeEntry::Compaction {
-                first_kept_entry_id,
-                ..
-            } => {
-                if first_kept_entry_id.is_none() {
-                    producer_ids.clear();
-                }
-                producer_ids.insert(0, e.id());
-            }
-            _ => {}
-        }
+/// Returns the harness to idle when dropped: an idle-only operation ends
+/// cleanly also when its future is dropped.
+struct IdleOnDrop<'a>(&'a AgentHarness);
+impl Drop for IdleOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.release_to_idle();
     }
-    producer_ids.get(cut_index).map(|s| s.to_string())
 }
 
 /// Counts one turn in flight for [`AgentHarness::wait_for_settled`].

@@ -13,6 +13,13 @@
 //! After the call, the approver's file review runs (unless step 2 or 3
 //! allowed the call), then `tool_result` hooks, which may add context for
 //! the model.
+//!
+//! Every decision is written as a decision record to the gate's
+//! [`DecisionSink`] before the call runs ([`crate::permissions::decision`]).
+//! A record that cannot be written refuses the call.
+//!
+//! A command the user typed (`session/shell`) passes the same Policy
+//! layers, rules and mode as a `bash` call ([`ToolGate::check_user_command`]).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -31,8 +38,17 @@ use tokio_util::sync::CancellationToken;
 
 use loop_protocol::ToolKind;
 
-use crate::permissions::{Call, Decision, PermissionMode, Policy};
-use crate::tool_approval::{PlanReview, ToolApprovalBridge, ToolPermission};
+use crate::permissions::decision::{
+    self, DecidedBy, DecisionAnswer, DecisionOutcome, DecisionSink, DecisionSource,
+    PolicyDecisionRecord,
+};
+use crate::permissions::paths::PathLimit;
+use crate::permissions::{
+    Call, Decision, GatePaths, LayerSource, PathFacts, PermissionMode, Policy, Verdict,
+};
+use crate::tool_approval::{PlanReview, Review, ToolApprovalBridge, ToolPermission};
+use loop_agent::harness::sandbox::PathNamespace;
+use loop_protocol::Caller;
 
 /// Why a call that needs approval is refused when nobody can approve it,
 /// naming a mode that would allow it.
@@ -62,7 +78,8 @@ const HOOK_OUTPUT_CAP: usize = 64 * 1024;
 /// Deny rules, hooks and an optional interactive approver.
 #[derive(Default)]
 pub struct ToolGate {
-    permissions: Mutex<BTreeMap<String, ToolPermission>>,
+    /// Shared, so the search filter takes the rules without copying them.
+    permissions: Mutex<Arc<BTreeMap<String, ToolPermission>>>,
     approver: Mutex<Option<Arc<ToolApprovalBridge>>>,
     hooks: Mutex<Option<HookRegistry>>,
     harness: Mutex<Weak<AgentHarness>>,
@@ -72,19 +89,203 @@ pub struct ToolGate {
     plan_return: Mutex<PermissionMode>,
     policy: Mutex<Policy>,
     workspace: Mutex<Option<PathBuf>>,
+    /// The directory the tools resolve relative paths against (the
+    /// harness's cwd); it can be below the workspace.
+    cwd: Mutex<Option<PathBuf>>,
+    /// More bases for relative deny and ask patterns ([`Call::rule_bases`]).
+    rule_bases: Mutex<Vec<PathBuf>>,
     /// Calls allowed without asking, counted by [`call_key`]; their
     /// after-call review is skipped. Keyed by more than the id, which a
     /// server may leave empty or reuse across parallel workflow tasks.
     allowed: Mutex<HashMap<String, usize>>,
     /// MCP servers, for the tools they mark read-only.
     mcp: Mutex<Option<Arc<loop_mcp::McpClientManager>>>,
+    /// Told the new mode when approving a plan changes it, so the Session
+    /// can record it for every attached Surface.
+    mode_recorder: Mutex<Option<ModeRecorder>>,
+    /// The Runtime's tool lock: set once, never cleared. Its layer is added
+    /// over the Policy on every check ([`Self::effective_policy`]), so
+    /// [`Self::set_policy`] cannot drop it.
+    tool_lock: std::sync::OnceLock<crate::permissions::tool_lock::ToolLock>,
+    /// Under a tool lock: the Session's folder and root as they resolved
+    /// when it opened. Set once; every path check compares against it.
+    confinement: std::sync::OnceLock<Arc<crate::permissions::tool_lock::Confinement>>,
+    /// Where the decision records go. `None` records nothing (a bare gate in
+    /// tests); every Session the factory opens has one.
+    decisions: Mutex<Option<Arc<dyn DecisionSink>>>,
+    /// Where path checks get their facts: the Session's Workspace env.
+    /// `None` uses the Runtime host's env ([`GatePaths::host`]).
+    paths: Mutex<Option<GatePaths>>,
+}
+
+/// What the gate decided about one call, before it is recorded.
+#[derive(Debug, Clone)]
+pub(crate) struct Decided {
+    pub(crate) outcome: DecisionOutcome,
+    pub(crate) answer: Option<DecisionAnswer>,
+    pub(crate) by: DecidedBy,
+    pub(crate) layer: Option<LayerSource>,
+    pub(crate) rule: Option<String>,
+    pub(crate) reason: Option<String>,
+    pub(crate) escalation: Option<String>,
+}
+
+impl Decided {
+    /// The mode's and the Policy's verdict as it stands.
+    pub(crate) fn from_verdict(verdict: &Verdict) -> Self {
+        let (outcome, reason) = match &verdict.decision {
+            Decision::Allow => (DecisionOutcome::Allow, None),
+            Decision::Ask => (DecisionOutcome::Ask, None),
+            Decision::Deny(reason) => (DecisionOutcome::Deny, Some(reason.clone())),
+        };
+        Self {
+            outcome,
+            answer: None,
+            by: verdict.by,
+            layer: verdict.layer,
+            rule: verdict.rule.clone(),
+            reason,
+            escalation: None,
+        }
+    }
+
+    /// A refusal by `by`.
+    pub(crate) fn deny(by: DecidedBy, reason: impl Into<String>) -> Self {
+        Self {
+            outcome: DecisionOutcome::Deny,
+            answer: None,
+            by,
+            layer: None,
+            rule: None,
+            reason: Some(reason.into()),
+            escalation: None,
+        }
+    }
+
+    /// An allow by `by`.
+    pub(crate) fn allow(by: DecidedBy) -> Self {
+        Self {
+            outcome: DecisionOutcome::Allow,
+            answer: None,
+            by,
+            layer: None,
+            rule: None,
+            reason: None,
+            escalation: None,
+        }
+    }
+
+    /// An "ask" the approver answered (`allowed`), through `escalation`.
+    pub(crate) fn answered(allowed: bool, escalation: Option<String>) -> Self {
+        Self {
+            outcome: DecisionOutcome::Ask,
+            answer: Some(if allowed {
+                DecisionAnswer::Allow
+            } else {
+                DecisionAnswer::Deny
+            }),
+            by: DecidedBy::Approver,
+            layer: None,
+            rule: None,
+            reason: None,
+            escalation,
+        }
+    }
+
+    /// Keep the layer and the rule of `verdict`, which led here.
+    pub(crate) fn after(mut self, verdict: &Verdict) -> Self {
+        self.layer = self.layer.or(verdict.layer);
+        self.rule = self.rule.or_else(|| verdict.rule.clone());
+        self
+    }
+
+    /// With `reason`.
+    pub(crate) fn because(mut self, reason: Option<String>) -> Self {
+        self.reason = reason;
+        self
+    }
+}
+
+/// An effect of the approver's answer, made only once the decision is
+/// recorded.
+pub(crate) enum After {
+    /// Approving a plan changes the mode.
+    Mode(PermissionMode),
+    /// "Accept all" grants a group for the rest of the Session.
+    Grant(&'static str),
+}
+
+/// The call a decision is about.
+pub(crate) struct Facts<'a> {
+    pub(crate) source: DecisionSource,
+    pub(crate) tool: &'a str,
+    pub(crate) kind: ToolKind,
+    pub(crate) call_id: Option<&'a str>,
+    pub(crate) args: &'a serde_json::Value,
+    /// Who acts, when the caller is known here (a user command); else the
+    /// sink says.
+    pub(crate) caller: Option<Caller>,
+    /// The Session, when known here.
+    pub(crate) session: Option<String>,
+}
+
+/// The rule name a record gives the `bash` block list.
+const BLOCK_LIST: &str = "bash block list";
+
+/// The `reason` a record keeps. An approver's or a hook's text can quote
+/// the call (a URL with a token, a search query, a command), so those get
+/// a fixed text; Loop's own reasons are scrubbed of URL credentials and
+/// capped ([`decision::scrub`]).
+fn record_reason(decided: &Decided) -> Option<String> {
+    let reason = decided.reason.as_deref()?;
+    Some(match decided.by {
+        DecidedBy::Approver => "the approver rejected it".to_owned(),
+        DecidedBy::Hook => "a tool_call hook blocked it".to_owned(),
+        _ => decision::scrub(reason, decision::MAX_REASON_BYTES),
+    })
+}
+
+/// Where a call reached the gate from, by its name and id: an MCP tool, a
+/// `/workflow` shell task (`wf-shell-…`), or the model's own tool.
+fn source_of(call: &ToolCall) -> DecisionSource {
+    if call.id.starts_with("wf-shell-") {
+        return DecisionSource::Workflow;
+    }
+    match loop_agent::harness::mcp::bridge::parse_mcp_tool_name(&call.name) {
+        Some((server, _)) => DecisionSource::Mcp(server.to_owned()),
+        None => DecisionSource::Native,
+    }
+}
+
+/// See [`ToolGate::set_mode_recorder`].
+pub type ModeRecorder = Arc<
+    dyn Fn(PermissionMode) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// A recorder that writes the mode into `native`'s current Session. It holds
+/// the backend weakly, so the gate never keeps it alive.
+pub fn mode_recorder(native: &Arc<loop_agent::native_backend::NativeBackend>) -> ModeRecorder {
+    let native = Arc::downgrade(native);
+    Arc::new(move |mode| {
+        let native = native.clone();
+        Box::pin(async move {
+            let Some(native) = native.upgrade() else {
+                return;
+            };
+            if let Err(error) = native.record_gate_mode(mode.as_str()).await {
+                tracing::warn!(%error, "record permission mode");
+            }
+        })
+    })
 }
 
 impl ToolGate {
     /// A gate enforcing `permissions` (from `settings.toolPermissions`).
     pub fn new(permissions: BTreeMap<String, ToolPermission>) -> Arc<Self> {
         Arc::new(Self {
-            permissions: Mutex::new(permissions),
+            permissions: Mutex::new(Arc::new(permissions)),
             ..Default::default()
         })
     }
@@ -97,7 +298,39 @@ impl ToolGate {
     ) -> Arc<Self> {
         let gate = Self::new(permissions);
         gate.set_workspace(crate::permissions::workspace_root(cwd));
+        *gate.cwd.lock() = Some(cwd.to_path_buf());
         gate
+    }
+
+    /// Create a gate bound to a Session's Workspace env: every path check
+    /// gets its facts from `paths`. `cwd` is the Session's folder for a
+    /// host-namespace env; a guest env's own cwd is used instead. The git
+    /// root is found through the env.
+    pub async fn new_for_env(
+        permissions: BTreeMap<String, ToolPermission>,
+        cwd: &std::path::Path,
+        paths: GatePaths,
+    ) -> Arc<Self> {
+        let gate = Self::new(permissions);
+        let cwd = match paths.namespace() {
+            PathNamespace::Host => cwd.to_path_buf(),
+            _ => paths.env().cwd().to_path_buf(),
+        };
+        gate.set_workspace(paths.workspace_root(&cwd).await);
+        *gate.cwd.lock() = Some(cwd);
+        gate.set_paths(paths);
+        gate
+    }
+
+    /// Get path facts from `paths` from the next call on.
+    pub fn set_paths(&self, paths: GatePaths) {
+        *self.paths.lock() = Some(paths);
+        self.allowed.lock().clear();
+    }
+
+    /// Where path checks get their facts.
+    pub fn paths(&self) -> GatePaths {
+        self.paths.lock().clone().unwrap_or_else(GatePaths::host)
     }
 
     /// Install the gate into `harness`'s tool slots and run its hooks.
@@ -105,6 +338,7 @@ impl ToolGate {
         self.workspace
             .lock()
             .get_or_insert_with(|| crate::permissions::workspace_root(&harness.cwd()));
+        self.cwd.lock().get_or_insert_with(|| harness.cwd());
         *self.hooks.lock() = Some(harness.hooks());
         *self.harness.lock() = Arc::downgrade(harness);
         harness.set_before_tool_call(Some(self.before_hook()));
@@ -120,12 +354,51 @@ impl ToolGate {
             kind: self.kind_now(tool),
             ..Call::new(tool, serde_json::Value::Null, self.workspace())
         };
-        self.policy.lock().available(self.mode(), &call)
+        self.effective_policy().available(self.mode(), &call)
     }
 
-    /// The Policy layers over the mode.
+    /// Lock this gate's tools for good with the Runtime's tool lock
+    /// ([`crate::permissions::tool_lock`]). A second lock is ignored; the
+    /// first one stays.
+    pub fn lock_tools(&self, lock: crate::permissions::tool_lock::ToolLock) {
+        let _ = self.tool_lock.set(lock);
+        self.allowed.lock().clear();
+    }
+
+    /// The tool lock in force, if any.
+    pub fn tool_lock(&self) -> Option<crate::permissions::tool_lock::ToolLock> {
+        self.tool_lock.get().copied()
+    }
+
+    /// Bind a locked gate's reads to `confinement` for good. A second one
+    /// is ignored; the first one stays.
+    pub fn confine(&self, confinement: crate::permissions::tool_lock::Confinement) {
+        let _ = self.confinement.set(Arc::new(confinement));
+        self.allowed.lock().clear();
+    }
+
+    /// Whether a locked gate may let a read of `path` through: inside the
+    /// stored folder and root. A locked gate without a confinement refuses.
+    fn locked_read_ok(&self, facts: &PathFacts, path: &std::path::Path) -> bool {
+        match self.confinement.get() {
+            Some(confined) => confined.allows_in(facts, path),
+            None => false,
+        }
+    }
+
+    /// The Policy every check uses: the one set, with the tool lock's layer
+    /// on top when there is a lock.
+    fn effective_policy(&self) -> Policy {
+        let policy = self.policy.lock().clone();
+        match self.tool_lock() {
+            Some(lock) => policy.with_only(crate::permissions::tool_lock::layer(lock)),
+            None => policy,
+        }
+    }
+
+    /// The Policy layers over the mode, the tool lock's included.
     pub fn policy(&self) -> Policy {
-        self.policy.lock().clone()
+        self.effective_policy()
     }
 
     /// Replace the Policy layers over the mode; applies to the next call.
@@ -177,6 +450,11 @@ impl ToolGate {
         self.allowed.lock().clear();
     }
 
+    /// Call `recorder` with the new mode when approving a plan changes it.
+    pub fn set_mode_recorder(&self, recorder: Option<ModeRecorder>) {
+        *self.mode_recorder.lock() = recorder;
+    }
+
     /// Look up MCP tools' `readOnlyHint` in `mcp`'s servers.
     pub fn set_mcp(&self, mcp: Arc<loop_mcp::McpClientManager>) {
         *self.mcp.lock() = Some(mcp);
@@ -196,6 +474,12 @@ impl ToolGate {
         }
     }
 
+    /// More directories relative `deny` and `ask` patterns match against:
+    /// a subagent bound to its own cwd keeps its parent's git root and cwd.
+    pub fn set_rule_bases(&self, bases: Vec<PathBuf>) {
+        *self.rule_bases.lock() = bases;
+    }
+
     /// The directory `accept-edits` may edit (default: the git root of the
     /// harness's cwd).
     pub fn set_workspace(&self, workspace: PathBuf) {
@@ -213,14 +497,84 @@ impl ToolGate {
     /// What the mode and the Policy say about a call, before hooks and the
     /// approver.
     pub async fn decide(&self, tool: &str, args: &serde_json::Value) -> Decision {
-        let call = self.call(tool, args).await;
-        self.policy
-            .lock()
-            .decide(self.mode(), &self.permissions.lock(), &call)
+        self.verdict(tool, args).await.decision
     }
 
-    async fn call(&self, tool: &str, args: &serde_json::Value) -> Call {
-        Call::resolve(tool, self.kind(tool).await, args, &self.workspace())
+    /// [`Self::decide`], with the step and the layer that decided.
+    pub async fn verdict(&self, tool: &str, args: &serde_json::Value) -> Verdict {
+        let policy = self.effective_policy();
+        let mode = self.mode();
+        let rules = self.rules();
+        self.with_call(tool, args, |call| {
+            if let Some(confined) = &call.confinement {
+                if confined.moved_in(&call.paths) {
+                    return Verdict {
+                        decision: Decision::Deny(format!(
+                            "`{tool}` is refused: this Session's folder {} was moved or \
+                             replaced after the Session opened, so the tool lock refuses \
+                             every call of this Session. Open a new Session.",
+                            confined.folder().display()
+                        )),
+                        by: DecidedBy::Off,
+                        rule: None,
+                        layer: Some(LayerSource::Runtime),
+                    };
+                }
+            }
+            policy.decide_why(mode, &rules, call)
+        })
+        .await
+        .unwrap_or_else(|limit| Verdict {
+            // Whatever the rules say: the gate could not check the path.
+            decision: Decision::Deny(format!("`{tool}` is refused: {limit}.")),
+            by: DecidedBy::Unreadable,
+            rule: None,
+            layer: None,
+        })
+    }
+
+    /// Whether a Policy layer's "ask" holds for the call. A path the gate
+    /// cannot check asks (fail closed).
+    async fn requires_ask(&self, tool: &str, args: &serde_json::Value) -> bool {
+        let policy = self.effective_policy();
+        self.with_call(tool, args, |call| policy.requires_ask(call))
+            .await
+            .unwrap_or(true)
+    }
+
+    /// Run `decide` on the call, with its path facts from the Session's
+    /// Workspace env ([`GatePaths::run`]). `decide` may run more than once.
+    /// Past a limit the result is [`PathLimit`]: the caller refuses.
+    async fn with_call<T>(
+        &self,
+        tool: &str,
+        args: &serde_json::Value,
+        decide: impl Fn(&Call) -> T,
+    ) -> Result<T, PathLimit> {
+        let workspace = self.workspace();
+        let cwd = self.cwd(&workspace);
+        let kind = self.kind(tool).await;
+        let bases = self.rule_bases.lock().clone();
+        let confinement = self.confinement.get().cloned();
+        self.paths()
+            .run(|facts| {
+                let call = Call {
+                    rule_bases: bases.clone(),
+                    confinement: confinement.clone(),
+                    ..Call::resolve_with(facts, tool, kind, args, &workspace, &cwd)
+                };
+                decide(&call)
+            })
+            .await
+    }
+
+    /// The directory the tools open relative paths against: the harness's
+    /// cwd, or the workspace when none is known.
+    fn cwd(&self, workspace: &std::path::Path) -> PathBuf {
+        self.cwd
+            .lock()
+            .clone()
+            .unwrap_or_else(|| workspace.to_path_buf())
     }
 
     /// Run `hooks` without a harness (tests, hosts that only gate agents).
@@ -228,8 +582,58 @@ impl ToolGate {
         *self.hooks.lock() = Some(hooks);
     }
 
+    /// The `toolPermissions` deny rule that refuses an external agent's
+    /// call, if any. Deny rules name Loop's own tools, so the call is
+    /// checked as each Loop tool of its kind (`bash` for a command, `write`
+    /// and `edit` for an edit, and so on) with the agent's raw input. A
+    /// relative path in that input is joined to the agent's `cwd`.
+    pub fn agent_call_denied(
+        &self,
+        kind: ToolKind,
+        args: &serde_json::Value,
+        cwd: &std::path::Path,
+    ) -> Option<String> {
+        self.agent_call_denied_by(kind, args, cwd)
+            .map(|(reason, _)| reason)
+    }
+
+    /// [`Self::agent_call_denied`], with the `toolPermissions` key that
+    /// denied it.
+    pub fn agent_call_denied_by(
+        &self,
+        kind: ToolKind,
+        args: &serde_json::Value,
+        cwd: &std::path::Path,
+    ) -> Option<(String, Option<String>)> {
+        let tools: &[&str] = match kind {
+            ToolKind::Execute => &["bash"],
+            ToolKind::Edit | ToolKind::Delete | ToolKind::Move => &["write", "edit"],
+            ToolKind::Read => &["read"],
+            ToolKind::Search => &["grep", "glob", "ls"],
+            ToolKind::Fetch => &["web_fetch", "web_search"],
+            ToolKind::Think | ToolKind::Other => &[],
+        };
+        let rules = self.rules();
+        let workspace = self.workspace();
+        // An external agent runs on the Runtime host, in its own folder
+        // there: its paths are host paths.
+        let host = PathFacts::runtime_host();
+        tools.iter().find_map(|tool| {
+            let call = Call {
+                rule_bases: self.rule_bases.lock().clone(),
+                ..Call::resolve_with(&host, tool, kind, args, &workspace, cwd)
+            };
+            let (rule, key) = crate::permissions::rule_and_key(&rules, &call);
+            (rule.permission == ToolPermission::Deny).then(|| {
+                (
+                    format!("Tool `{tool}` is denied by settings.toolPermissions"),
+                    key,
+                )
+            })
+        })
+    }
+
     /// The `tool_call` hooks' decision about an external agent's call.
-    /// Deny rules name Loop's own tools, so they do not apply here.
     pub async fn review_agent_call(&self, info: ToolCallInfo) -> Option<ToolDecision> {
         let hooks = self.hooks()?;
         hooks.emit(HarnessHookEvent::ToolCall(info)).await.decision
@@ -277,24 +681,52 @@ impl ToolGate {
     pub fn search_filter(self: &Arc<Self>) -> SearchFilter {
         let gate = Arc::downgrade(self);
         let home = dirs::home_dir();
+        let memo = Arc::new(crate::permissions::paths::SearchMemo::default());
         Arc::new(move |tool: &str, path: &std::path::Path| {
             let Some(gate) = gate.upgrade() else {
                 return true;
             };
             let workspace = gate.workspace();
-            let rules = gate.permissions.lock();
-            crate::permissions::search_may_show(&rules, tool, path, &workspace, home.as_deref())
+            let cwd = gate.cwd(&workspace);
+            // The filter cannot wait for the env (`SearchFilter` is sync):
+            // host facts for a host-namespace Session, none (fail closed)
+            // for a guest one.
+            let facts = gate.paths().sync_facts(&memo);
+            // Under a tool lock every walked entry must resolve inside the
+            // Session's folder: a symlink or hard link out is hidden, and a
+            // walk never enters a linked folder outside.
+            if gate.tool_lock().is_some() && !gate.locked_read_ok(&facts, path) {
+                return false;
+            }
+            let bases = gate.rule_bases.lock().clone();
+            // Not under the lock: matching reads the file system.
+            let rules = gate.rules();
+            crate::permissions::rules::search_may_show_with(
+                &facts,
+                &rules,
+                tool,
+                path,
+                &workspace,
+                &cwd,
+                &bases,
+                home.as_deref(),
+            )
         })
     }
 
     /// The `toolPermissions` rules in force.
     pub fn permissions(&self) -> BTreeMap<String, ToolPermission> {
-        self.permissions.lock().clone()
+        (*self.rules()).clone()
+    }
+
+    /// The rules in force, shared.
+    fn rules(&self) -> Arc<BTreeMap<String, ToolPermission>> {
+        Arc::clone(&self.permissions.lock())
     }
 
     /// Replace the per-tool permissions (settings changed).
     pub fn set_permissions(&self, permissions: BTreeMap<String, ToolPermission>) {
-        *self.permissions.lock() = permissions;
+        *self.permissions.lock() = Arc::new(permissions);
         self.allowed.lock().clear();
     }
 
@@ -330,7 +762,7 @@ impl ToolGate {
         &self,
         ctx: &BeforeToolCallContext,
         cancel: Option<CancellationToken>,
-    ) -> Option<BeforeToolCallResult> {
+    ) -> (Option<BeforeToolCallResult>, Decided, Option<After>) {
         let block = |reason: String| {
             Some(BeforeToolCallResult {
                 block: true,
@@ -338,10 +770,12 @@ impl ToolGate {
             })
         };
         let Some(approver) = self.approver() else {
-            return block(
-                "Plan mode ends when the user approves the plan, and nobody can approve it in \
-                 this run. Give the plan as your answer instead."
-                    .into(),
+            let reason = "Plan mode ends when the user approves the plan, and nobody can \
+                          approve it in this run. Give the plan as your answer instead.";
+            return (
+                block(reason.into()),
+                Decided::deny(DecidedBy::NoApprover, reason),
+                None,
             );
         };
         let plan = ctx
@@ -350,102 +784,361 @@ impl ToolGate {
             .and_then(|v| v.as_str())
             .unwrap_or_default();
         let back = *self.plan_return.lock();
-        match approver.review_plan(plan, back.as_str(), cancel).await {
+        let (review, escalation) = approver.review_plan(plan, back.as_str(), cancel).await;
+        match review {
             PlanReview::Approved { accept_edits } => {
-                self.set_mode(if accept_edits {
+                let mode = if accept_edits {
                     PermissionMode::AcceptEdits
                 } else {
                     back
-                });
-                None
+                };
+                // The mode changes once the decision is recorded.
+                (
+                    None,
+                    Decided::answered(true, escalation),
+                    Some(After::Mode(mode)),
+                )
             }
-            PlanReview::KeepPlanning(reason) => block(match reason {
-                Some(reason) => format!(
-                    "The user wants changes to the plan: {reason}. Stay in plan mode, revise the \
-                     plan and call {EXIT_PLAN_TOOL} again."
-                ),
-                None => format!(
-                    "The user did not approve the plan. Stay in plan mode: ask what to change, \
-                     or revise the plan and call {EXIT_PLAN_TOOL} again."
-                ),
-            }),
+            PlanReview::KeepPlanning(reason) => {
+                let reason = match reason {
+                    Some(reason) => format!(
+                        "The user wants changes to the plan: {reason}. Stay in plan mode, \
+                         revise the plan and call {EXIT_PLAN_TOOL} again."
+                    ),
+                    None => format!(
+                        "The user did not approve the plan. Stay in plan mode: ask what to \
+                         change, or revise the plan and call {EXIT_PLAN_TOOL} again."
+                    ),
+                };
+                let decided = Decided::answered(false, escalation).because(Some(reason.clone()));
+                (block(reason), decided, None)
+            }
         }
+    }
+
+    /// Write the decision record for `facts` and `decided` to the sink, and
+    /// wait for it. With no sink, nothing is written. `Err` is the refusal
+    /// to give when the record could not be written.
+    pub(crate) async fn record(&self, facts: Facts<'_>, decided: &Decided) -> Result<(), String> {
+        let Some(sink) = self.decisions.lock().clone() else {
+            return Ok(());
+        };
+        let context = sink.context(decided.escalation.as_deref());
+        let caller = facts.caller.unwrap_or(context.caller);
+        let session = match facts.session.or(context.session) {
+            Some(session) => Some(session),
+            None => self.harness_session().await,
+        };
+        let capability = Call {
+            kind: facts.kind,
+            ..Call::new(facts.tool, serde_json::Value::Null, PathBuf::new())
+        };
+        let record = PolicyDecisionRecord {
+            id: decision::record_id(),
+            ts_ms: decision::now_ms(),
+            tenant: caller.tenant().clone(),
+            principal: caller.principal().clone(),
+            via: caller.via().cloned(),
+            session,
+            turn: context.turn,
+            call_id: facts.call_id.filter(|id| !id.is_empty()).map(str::to_owned),
+            source: facts.source,
+            tool: decision::scrub(facts.tool, decision::MAX_NAME_BYTES),
+            kind: facts.kind,
+            capability: crate::permissions::Capability::of(&capability).id(),
+            subject: decision::subject_of(facts.kind, facts.args),
+            args_sha256: Some(decision::args_sha256(facts.args)),
+            outcome: decided.outcome,
+            answer: decided.answer,
+            by: decided.by,
+            layer: decided.layer.map(|layer| layer.id().to_owned()),
+            rule: decided
+                .rule
+                .as_deref()
+                .map(|rule| decision::scrub(rule, decision::MAX_NAME_BYTES)),
+            mode: Some(self.mode().as_str().to_owned()),
+            escalation: decided.escalation.clone(),
+            answered_by: (decided.by == DecidedBy::Approver)
+                .then_some(context.answered_by)
+                .flatten()
+                .map(|caller| caller.principal().clone()),
+            reason: record_reason(decided),
+        };
+        sink.record(&record).await.map_err(|error| {
+            tracing::warn!(%error, "Policy decision not recorded; the call is refused");
+            format!("`{}` is refused: {error}", facts.tool)
+        })
+    }
+
+    /// The Session id of the harness, when there is one.
+    async fn harness_session(&self) -> Option<String> {
+        let harness = self.harness.lock().upgrade()?;
+        let id = harness.session_id().await;
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// Write every decision record to `sink` from now on (`None`: write
+    /// none).
+    pub fn set_decision_sink(&self, sink: Option<Arc<dyn DecisionSink>>) {
+        *self.decisions.lock() = sink;
+    }
+
+    /// The sink decision records go to, if any.
+    pub fn decision_sink(&self) -> Option<Arc<dyn DecisionSink>> {
+        self.decisions.lock().clone()
+    }
+
+    /// The Policy check for a command the user typed (`session/shell`,
+    /// `!command`), which runs in the Session's tool environment as `bash`
+    /// does. The tool lock and the outside-user refusal come before it.
+    ///
+    /// The command is judged as a `bash` call with the same Policy layers,
+    /// `toolPermissions` rules and mode: a layer that turns the shell off, a
+    /// deny rule (plain or pattern) and `read-only` or `plan` mode (except
+    /// read-only commands) refuse it. Where the `bash` tool would ask, the
+    /// user who typed the command is the approver, so it runs without a
+    /// prompt, when the caller is this host's user or an in-process call. A
+    /// caller from outside the host cannot approve, so an "ask" refuses it.
+    /// Hooks are not run: they review the agent's tool calls, and a typed
+    /// command is the user's own action. The `bash` block list refuses as it
+    /// does for the tool.
+    ///
+    /// The decision is recorded before `Ok` returns. `Err` is the refusal.
+    pub async fn check_user_command(
+        &self,
+        command: &str,
+        session: Option<String>,
+        caller: Option<Caller>,
+    ) -> Result<(), loop_agent::native_backend::CommandRefused> {
+        use loop_agent::native_backend::CommandRefused;
+        let args = serde_json::json!({ "command": command });
+        let mut verdict = self.verdict("bash", &args).await;
+        // The `bash` block list is part of the decision, so the record says
+        // what happened.
+        if !matches!(verdict.decision, Decision::Deny(_)) {
+            if let Err(reason) = loop_agent::harness::tools::check_command_policy(command, &[]) {
+                verdict = Verdict {
+                    decision: Decision::Deny(reason),
+                    by: DecidedBy::Rule,
+                    rule: Some(BLOCK_LIST.to_owned()),
+                    layer: None,
+                };
+            }
+        }
+        let host = caller.as_ref().is_none_or(Caller::is_host_user);
+        let (result, decided) = match &verdict.decision {
+            Decision::Deny(reason) => (
+                Err(CommandRefused(reason.clone())),
+                Decided::from_verdict(&verdict),
+            ),
+            Decision::Allow => (Ok(()), Decided::from_verdict(&verdict)),
+            Decision::Ask if host => (Ok(()), Decided::allow(DecidedBy::User).after(&verdict)),
+            Decision::Ask => {
+                let reason = format!(
+                    "this command needs approval in {} mode, and a user from outside this \
+                     host cannot approve it",
+                    self.mode().as_str()
+                );
+                let decided = Decided::deny(DecidedBy::NoApprover, reason.clone()).after(&verdict);
+                (Err(CommandRefused(reason)), decided)
+            }
+        };
+        let facts = Facts {
+            source: DecisionSource::UserShell,
+            tool: "bash",
+            kind: ToolKind::Execute,
+            call_id: None,
+            args: &args,
+            caller,
+            session,
+        };
+        self.record(facts, &decided).await.map_err(CommandRefused)?;
+        result
+    }
+
+    /// [`Self::check_user_command`] as the backend's check for user
+    /// commands. It holds the gate weakly: a dropped gate refuses.
+    pub fn command_gate(self: &Arc<Self>) -> loop_agent::native_backend::CommandGate {
+        let gate = Arc::downgrade(self);
+        Arc::new(move |command: loop_agent::native_backend::UserCommand| {
+            let gate = gate.upgrade();
+            Box::pin(async move {
+                let Some(gate) = gate else {
+                    return Err(loop_agent::native_backend::CommandRefused(
+                        "the Session's permission gate is gone".to_owned(),
+                    ));
+                };
+                gate.check_user_command(
+                    &command.command,
+                    Some(command.session.0.clone()),
+                    command.caller,
+                )
+                .await
+            })
+        })
     }
 
     /// The gate's before-call check, for callers outside the harness
     /// (`mcp serve`).
     pub fn before_hook(self: &Arc<Self>) -> BeforeToolCallFn {
+        self.before_hook_from(None)
+    }
+
+    /// [`Self::before_hook`] for calls that all come from `source` (such as
+    /// `loop mcp serve`'s clients); `None` tells the source by the call.
+    pub fn before_hook_from(self: &Arc<Self>, source: Option<DecisionSource>) -> BeforeToolCallFn {
         let gate = Arc::clone(self);
         Arc::new(move |ctx, cancel| {
             let gate = Arc::clone(&gate);
+            let source = source.clone();
             Box::pin(async move {
-                let block = |reason: String| {
-                    Some(BeforeToolCallResult {
+                let tool_call = ctx.tool_call.clone();
+                let args = ctx.args.clone();
+                let source = source.unwrap_or_else(|| source_of(&tool_call));
+                let kind = gate.kind(&tool_call.name).await;
+                let (result, decided, unasked, after) = gate.check(ctx, cancel).await;
+                let facts = Facts {
+                    source,
+                    tool: &tool_call.name,
+                    kind,
+                    call_id: Some(&tool_call.id),
+                    args: &args,
+                    caller: None,
+                    session: None,
+                };
+                if let Err(reason) = gate.record(facts, &decided).await {
+                    return Some(BeforeToolCallResult {
                         block: true,
                         reason: Some(reason),
-                    })
-                };
-                let decision = gate.decide(&ctx.tool_call.name, &ctx.args).await;
-                if let Decision::Deny(reason) = decision {
-                    return block(reason);
+                    });
                 }
-                // Only the user ends plan mode: hooks don't decide this one.
-                if ctx.tool_call.name == EXIT_PLAN_TOOL {
-                    return gate.review_plan(&ctx, cancel).await;
+                if unasked {
+                    gate.mark_allowed(&tool_call, &args);
                 }
-                if let Some(hooks) = gate.hooks() {
-                    let info = gate.call_info(&ctx.tool_call, &ctx.args).await;
-                    let emit = hooks.emit(HarnessHookEvent::ToolCall(info));
-                    // Cancelling the turn drops the emit, which kills any
-                    // command hook still running.
-                    let outcome = match &cancel {
-                        Some(cancel) => tokio::select! {
-                            outcome = emit => outcome,
-                            () = cancel.cancelled() => return block("Operation aborted".into()),
-                        },
-                        None => emit.await,
-                    };
-                    match outcome.decision {
-                        Some(ToolDecision::Block { reason }) => return block(reason),
-                        Some(ToolDecision::Allow) => {
-                            // A Policy layer's "ask" holds even against a hook.
-                            let call = gate.call(&ctx.tool_call.name, &ctx.args).await;
-                            if !gate.policy.lock().requires_ask(&call) {
-                                gate.mark_allowed(&ctx.tool_call, &ctx.args);
-                                return None;
-                            }
+                // Effects of the answer come only after it is recorded.
+                match after {
+                    Some(After::Mode(mode)) => {
+                        gate.set_mode(mode);
+                        let recorder = gate.mode_recorder.lock().clone();
+                        if let Some(recorder) = recorder {
+                            recorder(mode).await;
                         }
-                        None => {}
                     }
-                }
-                if decision == Decision::Allow {
-                    gate.mark_allowed(&ctx.tool_call, &ctx.args);
-                    return None;
-                }
-                match gate.approver() {
-                    // Only some tools have an approval prompt; asking about
-                    // the others would silently run them, so refuse instead.
-                    Some(_)
-                        if !crate::tool_approval::interactive_tools()
-                            .contains(&ctx.tool_call.name.as_str()) =>
-                    {
-                        block(format!(
-                            "`{}` needs approval, but Loop has no approval prompt for it yet. \
-                             Set it to allow or deny in settings.toolPermissions.",
-                            ctx.tool_call.name
-                        ))
+                    Some(After::Grant(group)) => {
+                        if let Some(approver) = gate.approver() {
+                            approver.grant_and_persist(group).await;
+                        }
                     }
-                    Some(approver) => {
-                        let call = gate.call(&ctx.tool_call.name, &ctx.args).await;
-                        let ignore_grants = gate.policy.lock().requires_ask(&call);
-                        approver
-                            .review_before_tool(ctx, cancel, ignore_grants)
-                            .await
-                    }
-                    None => block(headless_refusal(&ctx.tool_call.name, gate.mode())),
+                    None => {}
                 }
+                result
             })
         })
+    }
+
+    /// The decision on one call, in the gate's check order: the result for
+    /// the harness, what to record, and whether it runs without asking (so
+    /// the after-call review is skipped).
+    async fn check(
+        &self,
+        ctx: BeforeToolCallContext,
+        cancel: Option<CancellationToken>,
+    ) -> (Option<BeforeToolCallResult>, Decided, bool, Option<After>) {
+        let block = |reason: String| {
+            Some(BeforeToolCallResult {
+                block: true,
+                reason: Some(reason),
+            })
+        };
+        let verdict = self.verdict(&ctx.tool_call.name, &ctx.args).await;
+        if let Decision::Deny(reason) = &verdict.decision {
+            return (
+                block(reason.clone()),
+                Decided::from_verdict(&verdict),
+                false,
+                None,
+            );
+        }
+        // Only the user ends plan mode: hooks don't decide this one.
+        if ctx.tool_call.name == EXIT_PLAN_TOOL {
+            let (result, decided, after) = self.review_plan(&ctx, cancel).await;
+            return (result, decided, false, after);
+        }
+        if let Some(hooks) = self.hooks() {
+            let info = self.call_info(&ctx.tool_call, &ctx.args).await;
+            let emit = hooks.emit(HarnessHookEvent::ToolCall(info));
+            // Cancelling the turn drops the emit, which kills any command
+            // hook still running.
+            let outcome = match &cancel {
+                Some(cancel) => tokio::select! {
+                    outcome = emit => outcome,
+                    () = cancel.cancelled() => {
+                        let reason = "Operation aborted";
+                        return (
+                            block(reason.into()),
+                            Decided::deny(DecidedBy::Hook, reason),
+                            false,
+                            None,
+                        );
+                    }
+                },
+                None => emit.await,
+            };
+            let hook_allows = matches!(outcome.decision, Some(ToolDecision::Allow));
+            if let Some(ToolDecision::Block { reason }) = outcome.decision {
+                let decided = Decided::deny(DecidedBy::Hook, reason.clone());
+                return (block(reason), decided, false, None);
+            }
+            // A Policy layer's "ask" holds even against a hook.
+            if hook_allows && !self.requires_ask(&ctx.tool_call.name, &ctx.args).await {
+                return (None, Decided::allow(DecidedBy::Hook), true, None);
+            }
+        }
+        if verdict.decision == Decision::Allow {
+            return (None, Decided::from_verdict(&verdict), true, None);
+        }
+        match self.approver() {
+            // Only some tools have an approval prompt; asking about the
+            // others would silently run them, so refuse instead.
+            Some(_)
+                if !crate::tool_approval::interactive_tools()
+                    .contains(&ctx.tool_call.name.as_str()) =>
+            {
+                let reason = format!(
+                    "`{}` needs approval, but Loop has no approval prompt for it yet. Set it \
+                     to allow or deny in settings.toolPermissions.",
+                    ctx.tool_call.name
+                );
+                let decided = Decided::deny(DecidedBy::NoApprover, reason.clone()).after(&verdict);
+                (block(reason), decided, false, None)
+            }
+            Some(approver) => {
+                let ignore_grants = self.requires_ask(&ctx.tool_call.name, &ctx.args).await;
+                let (result, review) = approver
+                    .review_before_tool(ctx, cancel, ignore_grants)
+                    .await;
+                let mut after = None;
+                let decided = match review {
+                    Review::Granted => Decided::allow(DecidedBy::Grant).after(&verdict),
+                    // A file tool: the review comes after the write, and its
+                    // answer gets its own record then.
+                    Review::Later => Decided::from_verdict(&verdict),
+                    Review::Asked { escalation, grant } => {
+                        after = grant.map(After::Grant);
+                        let reason = result.as_ref().and_then(|r| r.reason.clone());
+                        Decided::answered(result.is_none(), escalation)
+                            .after(&verdict)
+                            .because(reason)
+                    }
+                };
+                (result, decided, false, after)
+            }
+            None => {
+                let reason = headless_refusal(&ctx.tool_call.name, self.mode());
+                let decided = Decided::deny(DecidedBy::NoApprover, reason.clone()).after(&verdict);
+                (block(reason), decided, false, None)
+            }
+        }
     }
 
     /// The gate's after-call step, for callers outside the harness.
@@ -457,11 +1150,29 @@ impl ToolGate {
                 let allowed = gate.take_allowed(&ctx.tool_call, &ctx.args);
                 let patch = match gate.approver() {
                     Some(approver) if !allowed => {
-                        let call = gate.call(&ctx.tool_call.name, &ctx.args).await;
-                        let ignore_grants = gate.policy.lock().requires_ask(&call);
-                        approver
+                        let ignore_grants = gate.requires_ask(&ctx.tool_call.name, &ctx.args).await;
+                        let (patch, answer) = approver
                             .review_after_file_tool(ctx.clone(), cancel, ignore_grants)
-                            .await
+                            .await;
+                        // The answer to a review after the write gets its
+                        // own record. The write already happened; a reject
+                        // reverted it.
+                        if let Some(answer) = answer {
+                            let decided = Decided::answered(answer.accepted, answer.escalation);
+                            let facts = Facts {
+                                source: source_of(&ctx.tool_call),
+                                tool: &ctx.tool_call.name,
+                                kind: gate.kind(&ctx.tool_call.name).await,
+                                call_id: Some(&ctx.tool_call.id),
+                                args: &ctx.args,
+                                caller: None,
+                                session: None,
+                            };
+                            if let Err(error) = gate.record(facts, &decided).await {
+                                tracing::warn!(%error, "file review answer not recorded");
+                            }
+                        }
+                        patch
                     }
                     _ => None,
                 };
@@ -582,7 +1293,7 @@ mod tests {
         assert!(before(call("bash"), None).await.is_some());
     }
 
-    fn hooks(files: &[serde_json::Value]) -> (tempfile::TempDir, HookRegistry) {
+    pub(super) fn hooks(files: &[serde_json::Value]) -> (tempfile::TempDir, HookRegistry) {
         let dir = tempfile::tempdir().unwrap();
         let paths: Vec<_> = files
             .iter()
@@ -619,6 +1330,110 @@ mod tests {
         let (bridge, prompts) = ToolApprovalBridge::new(env, None, Default::default());
         gate.set_approver(Some(Arc::new(bridge)));
         (gate, prompts)
+    }
+
+    /// The second layer: a locked tool that reaches the gate anyway is
+    /// refused, whatever the mode, the rules, a hook, a grant or a new
+    /// Policy say.
+    #[tokio::test]
+    async fn a_tool_lock_refuses_calls_nothing_can_widen() {
+        use crate::permissions::tool_lock::{layer, ToolLock};
+        use crate::permissions::{Capability, Layer, LayerSource, Setting, State};
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        std::fs::write(ws.join("a.txt"), "a").unwrap();
+        let (gate, mut prompts) = gate_with_approver(&[
+            ("bash", "allow"),
+            ("write", "allow"),
+            ("edit", "allow"),
+            ("subagent", "allow"),
+            ("mcp__fs__write", "allow"),
+        ]);
+        gate.set_workspace(ws.clone());
+        *gate.cwd.lock() = Some(ws.clone());
+        let (_dir, registry) = hooks(&[serde_json::json!(
+            {"on": "tool_call", "action": {"allow": true}}
+        )]);
+        gate.set_hooks(registry);
+        gate.set_mode(PermissionMode::FullAccess);
+        let before = gate.before_hook();
+        // Control: unlocked, full access runs everything.
+        assert!(before(call("bash"), None).await.is_none());
+        assert!(gate.available("bash"));
+
+        gate.lock_tools(ToolLock::Chat);
+        let removed = [
+            "bash",
+            "write",
+            "edit",
+            "subagent",
+            "todo",
+            "exit_plan",
+            "spawn_task",
+            "mcp__fs__write",
+            "brand_new_tool",
+        ];
+        type Change = Box<dyn Fn(&ToolGate)>;
+        let widen: [(&str, Change); 5] = [
+            (
+                "full-access",
+                Box::new(|g| g.set_mode(PermissionMode::FullAccess)),
+            ),
+            ("plan", Box::new(|g| g.set_mode(PermissionMode::Plan))),
+            (
+                "allow rules",
+                Box::new(|g| {
+                    g.set_permissions(BTreeMap::from([
+                        ("bash".into(), ToolPermission::Allow),
+                        ("write".into(), ToolPermission::Allow),
+                    ]))
+                }),
+            ),
+            // What `subagent::confine` and a future settings loader do.
+            (
+                "a new Policy",
+                Box::new(|g| {
+                    let on = Setting::always(State::On);
+                    let (policy, _) =
+                        crate::permissions::Policy::new(vec![Layer::new(LayerSource::Session)
+                            .set(Capability::Shell, on.clone())
+                            .set(Capability::Other, on)]);
+                    g.set_policy(policy)
+                }),
+            ),
+            (
+                "a Policy without the lock",
+                Box::new(|g| g.set_policy(Default::default())),
+            ),
+        ];
+        for (what, change) in widen {
+            change(&gate);
+            for tool in removed {
+                assert!(!gate.available(tool), "{what}: {tool} offered");
+                let mut ctx = call(tool);
+                ctx.args = serde_json::json!({"command": "touch x", "path": "a.txt"});
+                let result = before(ctx, None).await.expect("refused");
+                assert!(result.block, "{what}: {tool}");
+                let reason = result.reason.unwrap_or_default();
+                assert!(
+                    reason.contains("the Runtime's tool lock"),
+                    "{what}: {reason}"
+                );
+            }
+            for tool in ["read", "grep", "glob", "ls", "web_fetch", "web_search"] {
+                assert!(gate.available(tool), "{what}: {tool} removed");
+            }
+        }
+        assert!(prompts.try_recv().is_err(), "nobody was asked");
+        // A second lock does not replace the first, and the Policy shows it.
+        gate.lock_tools(ToolLock::Unknown);
+        assert_eq!(gate.tool_lock(), Some(ToolLock::Chat));
+        let (with_lock, _) = gate.policy().with(Layer::new(LayerSource::Session));
+        assert_eq!(
+            gate.policy().with_only(layer(ToolLock::Chat)),
+            gate.policy()
+        );
+        assert_ne!(with_lock, crate::permissions::Policy::default());
     }
 
     #[tokio::test]
@@ -898,6 +1713,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approving_a_plan_tells_the_recorder_the_new_mode() {
+        let (gate, mut prompts) = gate_with_approver(&[]);
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let sink = told.clone();
+        gate.set_mode_recorder(Some(Arc::new(move |mode| {
+            let sink = sink.clone();
+            Box::pin(async move { sink.lock().push(mode) })
+        })));
+        gate.set_mode(PermissionMode::FullAccess);
+        gate.set_mode(PermissionMode::Plan);
+        let before = gate.before_hook();
+        let pending = tokio::spawn(async move { before(exit_plan(), None).await });
+        let prompt = prompts.recv().await.unwrap();
+        assert!(told.lock().is_empty(), "entering plan is not the gate's");
+        prompt
+            .response_tx
+            .send(crate::tool_approval::ApprovalDecision::Accept)
+            .unwrap();
+        assert!(pending.await.unwrap().is_none());
+        assert_eq!(*told.lock(), vec![PermissionMode::FullAccess]);
+    }
+
+    #[tokio::test]
     async fn plan_mode_returns_to_the_mode_it_was_entered_from() {
         let (gate, mut prompts) = gate_with_approver(&[]);
         gate.set_mode(PermissionMode::FullAccess);
@@ -942,6 +1780,115 @@ mod tests {
         );
     }
 
+    /// The cwd can be below the workspace (the git root); a relative path
+    /// is checked where the tools open it, against the cwd.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relative_paths_are_checked_against_the_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        let sub = repo.join("sub");
+        let secret = root.join("secret");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("key"), "k").unwrap();
+        std::os::unix::fs::symlink(secret.join("key"), sub.join("notes")).unwrap();
+        let gate = ToolGate::new_for_workspace(
+            crate::tool_approval::permissions_from_settings(&BTreeMap::from([(
+                format!("read({}/*)", secret.display()),
+                "deny".into(),
+            )])),
+            &sub,
+        );
+        gate.set_mode(PermissionMode::FullAccess);
+        let read = |path: &str| serde_json::json!({ "path": path });
+        assert!(matches!(
+            gate.decide("read", &read("notes")).await,
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            gate.decide("read", &read("other.txt")).await,
+            Decision::Allow
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_search_filter_matches_relative_rules_against_the_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let svc = repo.join("svc");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(svc.join("secrets")).unwrap();
+        let gate = ToolGate::new_for_workspace(
+            crate::tool_approval::permissions_from_settings(&BTreeMap::from([(
+                "read(secrets/*)".into(),
+                "deny".into(),
+            )])),
+            &svc,
+        );
+        let filter = gate.search_filter();
+        assert!(!filter("grep", &svc.join("secrets/key")));
+        assert!(filter("grep", &svc.join("main.rs")));
+    }
+
+    /// An ACP agent's relative path is checked against its cwd.
+    #[cfg(unix)]
+    #[test]
+    fn agent_calls_are_checked_against_the_agent_cwd() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let svc = repo.join("svc");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(svc.join("secrets")).unwrap();
+        let gate = ToolGate::new_for_workspace(
+            crate::tool_approval::permissions_from_settings(&BTreeMap::from([(
+                format!("read({}/*)", svc.join("secrets").display()),
+                "deny".into(),
+            )])),
+            &repo,
+        );
+        let args = serde_json::json!({ "path": "secrets/key" });
+        assert!(gate
+            .agent_call_denied(ToolKind::Read, &args, &svc)
+            .is_some());
+        assert!(gate
+            .agent_call_denied(ToolKind::Read, &args, &repo)
+            .is_none());
+    }
+
+    /// The parent's git root stays a base for relative deny rules in a
+    /// subagent gate bound to its own cwd.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rule_bases_reach_the_gate_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let svc = repo.join("svc");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        std::fs::create_dir_all(&svc).unwrap();
+        std::fs::write(repo.join("secrets/key"), "k").unwrap();
+        let gate = ToolGate::new_for_workspace(
+            crate::tool_approval::permissions_from_settings(&BTreeMap::from([(
+                "read(secrets/*)".into(),
+                "deny".into(),
+            )])),
+            &svc,
+        );
+        gate.set_workspace(svc.clone());
+        gate.set_mode(PermissionMode::FullAccess);
+        let read = serde_json::json!({ "path": "../secrets/key" });
+        assert_eq!(gate.decide("read", &read).await, Decision::Allow);
+        gate.set_rule_bases(vec![repo.clone()]);
+        assert!(matches!(
+            gate.decide("read", &read).await,
+            Decision::Deny(_)
+        ));
+    }
+
     #[tokio::test]
     async fn ask_for_a_tool_without_a_prompt_is_refused_not_run() {
         let (gate, mut prompts) = gate_with_approver(&[("mcp__github__*", "ask")]);
@@ -952,3 +1899,7 @@ mod tests {
         assert!(prompts.try_recv().is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "tool_gate_decision_tests.rs"]
+mod decision_tests;

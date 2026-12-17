@@ -1,15 +1,19 @@
-use std::{
-    fs,
-    io::Write,
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+//! The managed installation: the `loop` binary, its `.loop-update/` state folder,
+//! the operation lock, and install, rollback and uninstall.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{sha256_file, Error, Result};
 
+/// The directory that holds the installed `loop` binary: `LOOP_INSTALL_DIR` when
+/// set, otherwise `~/.loop/bin`. Returns an error when there is no home
+/// directory.
 pub fn default_install_dir() -> Result<PathBuf> {
     if let Some(dir) = std::env::var_os("LOOP_INSTALL_DIR") {
         return Ok(PathBuf::from(dir));
@@ -19,7 +23,7 @@ pub fn default_install_dir() -> Result<PathBuf> {
         .ok_or_else(|| Error::Invalid("Cannot find the home directory".into()))
 }
 
-/// Ownership is limited to `loop[.exe]` and the reserved `.loop-update/` folder.
+/// Ownership is limited to `loop` and the reserved `.loop-update/` folder.
 /// Installers use the same layout. No config or session paths are accepted.
 pub struct Installation {
     executable: PathBuf,
@@ -64,23 +68,31 @@ impl Installation {
         Self::managed_executable().is_ok()
     }
 
+    /// The path of the running executable, if it is the `loop` binary in
+    /// [`default_install_dir`] and the directory has the `.loop-update/` marker.
+    /// Returns an error that tells the user how to update otherwise.
     pub fn managed_executable() -> Result<PathBuf> {
         let executable = std::env::current_exe()?;
         let dir = default_install_dir()?;
-        let expected = dir.join(if cfg!(windows) { "loop.exe" } else { "loop" });
+        let expected = dir.join("loop");
         if !managed_at(&executable, &expected) {
             return Err(Error::Invalid(format!(
-                "Cannot self-update {}: no installer ownership marker (.loop-update/). Use its package manager or install.sh/install.ps1. LOOP_INSTALL_DIR currently resolves to {}",
+                "Cannot self-update {}: no installer ownership marker (.loop-update/). Use its package manager or install.sh. LOOP_INSTALL_DIR currently resolves to {}",
                 executable.display(), dir.display()
             )));
         }
         Ok(executable)
     }
 
+    /// Take the lock for the running executable. Fails when it is not managed
+    /// (see [`Installation::managed_executable`]).
     pub fn current() -> Result<Self> {
         Self::at(Self::managed_executable()?)
     }
 
+    /// The file where the startup update check caches the latest release, in
+    /// the `.loop-update/` folder. Creates the folder if it is missing and
+    /// fails when the executable is not managed.
     pub fn notification_cache_path() -> Result<PathBuf> {
         let executable = Self::managed_executable()?;
         let state = executable
@@ -131,12 +143,15 @@ impl Installation {
         Ok(installation)
     }
 
+    /// A new temporary directory inside `.loop-update/`, for downloads. It is
+    /// deleted when dropped.
     pub fn staging(&self) -> Result<tempfile::TempDir> {
         Ok(tempfile::Builder::new()
             .prefix("stage-")
             .tempdir_in(&self.state_dir)?)
     }
 
+    /// The path of the managed executable.
     pub fn executable(&self) -> &Path {
         &self.executable
     }
@@ -181,10 +196,7 @@ impl Installation {
     }
 
     fn backup_path(&self, hash: &str) -> PathBuf {
-        self.state_dir.join(format!(
-            "previous-{hash}{}",
-            if cfg!(windows) { ".exe" } else { "" }
-        ))
+        self.state_dir.join(format!("previous-{hash}"))
     }
 
     fn replace(&self, candidate: &Path, record: Rollback) -> Result<()> {
@@ -242,8 +254,8 @@ impl Installation {
         record: &Rollback,
     ) -> Vec<String> {
         let mut failures = Vec::new();
-        // Windows replacement can move the old executable before a later
-        // copy/rename fails. Restore its public path before returning.
+        // A failed replacement can leave the old executable missing. Restore
+        // its public path before returning.
         if !self.executable.exists() {
             let restore = || -> Result<()> {
                 let mut temp = tempfile::NamedTempFile::new_in(self.install_dir()?)?;
@@ -286,7 +298,6 @@ impl Installation {
         temp.as_file().sync_all()?;
         temp.persist(self.state_dir.join("rollback.json"))
             .map_err(|e| e.error)?;
-        #[cfg(unix)]
         fs::File::open(&self.state_dir)?.sync_all()?;
         Ok(())
     }
@@ -296,7 +307,7 @@ impl Installation {
             self_replace::self_replace(candidate)?;
         } else {
             // Used by installers and embedding callers; never copy over a
-            // live executable in place. Windows fails safely if it is in use.
+            // live executable in place.
             let mut temp = tempfile::NamedTempFile::new_in(self.install_dir()?)?;
             std::io::copy(&mut fs::File::open(candidate)?, &mut temp)?;
             temp.as_file().sync_all()?;
@@ -306,6 +317,10 @@ impl Installation {
         Ok(())
     }
 
+    /// Reinstall the binary that the last [`Installation::install`] replaced.
+    /// Refuses when the rollback record is missing or invalid, or when the
+    /// installed binary or the saved one does not match its recorded SHA-256.
+    /// Returns the version that was restored.
     pub async fn rollback(&self) -> Result<String> {
         let record_path = self.state_dir.join("rollback.json");
         regular(&record_path).map_err(|_| Error::Invalid("No rollback record found".into()))?;
@@ -332,6 +347,8 @@ impl Installation {
         Ok(record.previous_version)
     }
 
+    /// Remove the binary and everything in `.loop-update/`, and the folder
+    /// itself. The lock is released last. Consumes the installation.
     pub fn uninstall(mut self) -> Result<()> {
         regular(&self.executable)?;
         if fs::canonicalize(std::env::current_exe()?)? == fs::canonicalize(&self.executable)? {
@@ -370,13 +387,7 @@ impl Installation {
 }
 
 fn managed_at(executable: &Path, default: &Path) -> bool {
-    if regular(executable).is_err()
-        || executable.file_name()
-            != Some(std::ffi::OsStr::new(if cfg!(windows) {
-                "loop.exe"
-            } else {
-                "loop"
-            }))
+    if regular(executable).is_err() || executable.file_name() != Some(std::ffi::OsStr::new("loop"))
     {
         return false;
     }
@@ -416,9 +427,7 @@ mod tests {
     #[test]
     fn ownership_is_lock_free_and_supports_custom_installs() {
         let tmp = tempfile::tempdir().unwrap();
-        let exe = tmp
-            .path()
-            .join(if cfg!(windows) { "loop.exe" } else { "loop" });
+        let exe = tmp.path().join("loop");
         let default = tmp.path().join("other/loop");
         fs::write(&exe, "fixture").unwrap();
         assert!(!managed_at(&exe, &default));
@@ -435,9 +444,7 @@ mod tests {
     fn failed_replace_keeps_original_error_and_record() {
         for old_record in [Some(b"{\"previous\":true}".to_vec()), None] {
             let tmp = tempfile::tempdir().unwrap();
-            let exe = tmp
-                .path()
-                .join(if cfg!(windows) { "loop.exe" } else { "loop" });
+            let exe = tmp.path().join("loop");
             fs::write(&exe, "old").unwrap();
             let installation = Installation::at(exe.clone()).unwrap();
             let record_path = installation.state_dir.join("rollback.json");
@@ -464,7 +471,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlink_markers_do_not_establish_ownership() {
         let tmp = tempfile::tempdir().unwrap();

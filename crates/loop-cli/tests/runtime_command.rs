@@ -1,11 +1,8 @@
-#![cfg(unix)]
 //! `loop runtime start|stop|status` end to end: spawn the built binary with an isolated agent dir.
 
-use std::{
-    path::{Path, PathBuf},
-    process::Stdio,
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::{Child, Command};
 
 fn serve(agent: &Path, args: &[&str]) -> Command {
@@ -16,6 +13,8 @@ fn serve(agent: &Path, args: &[&str]) -> Command {
         .env("LOOP_CODING_AGENT_SESSION_DIR", agent.join("sessions"))
         .env_remove("LOOP_DEBUG")
         .env_remove("RUST_LOG")
+        .env_remove("LOOP_TOOL_LOCK")
+        .env_remove("LOOP_TOOL_LOCK_ROOT")
         .current_dir(agent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -56,6 +55,106 @@ fn agent_dir() -> (tempfile::TempDir, PathBuf) {
     let agent = dir.path().join("agent");
     std::fs::create_dir_all(&agent).unwrap();
     (dir, agent)
+}
+
+#[tokio::test]
+async fn websocket_refuses_non_loopback_before_starting() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for address in ["0.0.0.0:0", "[::]:0", "192.0.2.1:0"] {
+            let (_dir, agent) = agent_dir();
+            let output = serve(&agent, &["--listen", address])
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("non-loopback") && error.contains("TLS"),
+                "{error}"
+            );
+            assert!(!agent.join("run/runtime.pid").exists());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn websocket_publishes_only_its_url_and_keeps_a_private_fresh_token() {
+    use std::os::unix::fs::PermissionsExt;
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (_dir, agent) = agent_dir();
+        let socket = agent.join("run/runtime.sock");
+        let token_file = agent.join("run/runtime.token");
+        let mut previous = String::new();
+        for _ in 0..2 {
+            let mut child = serve(&agent, &["--listen", "127.0.0.1:0"]).spawn().unwrap();
+            wait_for(&socket, &mut child).await;
+            let token = std::fs::read_to_string(&token_file).expect("WebSocket token file");
+            assert!(token.trim().len() >= 43);
+            assert_ne!(token, previous, "each start generates a fresh token");
+            for (path, mode) in [(&token_file, 0o600), (&agent.join("run"), 0o700)] {
+                assert_eq!(
+                    std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+            }
+            let output = Command::new(env!("CARGO_BIN_EXE_loop"))
+                .args([
+                    "runtime",
+                    "status",
+                    "--json",
+                    "--socket",
+                    socket.to_str().unwrap(),
+                ])
+                .output()
+                .await
+                .unwrap();
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(!text.contains(token.trim()), "status leaks the token");
+            let status: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let url = status["listen_url"].as_str().expect("listen URL");
+            assert!(url.starts_with("ws://127.0.0.1:"), "{url}");
+            let transport = loop_wire::socket::websocket_connect(url, token.trim())
+                .await
+                .unwrap();
+            drop(transport);
+            let remote = loop_cli::runtime_launch::connect(
+                &loop_cli::runtime_launch::Target::WebSocket(url.into()),
+                Some(&token_file),
+                std::sync::Arc::new(loop_cli::surface_client::RemoteHost::default()),
+            )
+            .await
+            .unwrap();
+            assert!(remote.is_websocket());
+            assert!(!remote.status().await.unwrap().auto_started);
+            let mut env_token = Command::new(env!("CARGO_BIN_EXE_loop"));
+            env_token
+                .args(["session", "list", "--url", url, "--json"])
+                .env("LOOP_RUNTIME_TOKEN", token.trim());
+            let output = env_token.output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let output = Command::new(env!("CARGO_BIN_EXE_loop"))
+                .args(["session", "list", "--url", url, "--json"])
+                .env_remove("LOOP_RUNTIME_TOKEN")
+                .output()
+                .await
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr)
+                .contains("require LOOP_RUNTIME_TOKEN or --token-file"));
+            assert_eq!(remote.server().version, env!("CARGO_PKG_VERSION"));
+            assert_eq!(remote.status().await.unwrap().pid, child.id().unwrap());
+            drop(remote);
+            signal(&child, "-TERM");
+            assert!(child.wait().await.unwrap().success());
+            assert!(!token_file.exists(), "remove the token on clean shutdown");
+            previous = token;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -153,6 +252,81 @@ async fn a_client_connects_through_remote_backend() {
     assert!(status.success());
 }
 
+#[tokio::test]
+async fn an_unknown_tool_lock_stops_startup() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let cases: [(Option<&str>, Option<&str>, bool, &str); 5] = [
+            (Some("chatt"), None, true, "unknown tool lock"),
+            (None, Some("CHAT"), true, "unknown tool lock"),
+            (None, Some(""), true, "is empty"),
+            (Some("chat"), None, false, "needs a root folder"),
+            (None, None, true, "without a tool lock"),
+        ];
+        for (flag, env, root, want) in cases {
+            let (_dir, agent) = agent_dir();
+            let mut cmd = serve(&agent, &[]);
+            if let Some(flag) = flag {
+                cmd.args(["--tool-lock", flag]);
+            }
+            if let Some(env) = env {
+                cmd.env("LOOP_TOOL_LOCK", env);
+            }
+            if root {
+                cmd.env("LOOP_TOOL_LOCK_ROOT", &agent);
+            }
+            let output = cmd.output().await.unwrap();
+            assert!(!output.status.success());
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(want), "{want}: {error}");
+            assert!(!agent.join("run/runtime.pid").exists());
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// `LOOP_TOOL_LOCK=chat` locks the Runtime: `initialize` advertises it and
+/// hides the shell and workflows, and `loop runtime status` shows it.
+#[tokio::test]
+async fn the_tool_lock_from_the_environment_is_advertised() {
+    use loop_protocol::{AgentBackend, HostServices};
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (_dir, agent) = agent_dir();
+        let socket = agent.join("run/runtime.sock");
+        let mut child = serve(&agent, &[])
+            .env("LOOP_TOOL_LOCK", "chat")
+            .env("LOOP_TOOL_LOCK_ROOT", &agent)
+            .spawn()
+            .unwrap();
+        wait_for(&socket, &mut child).await;
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let backend = loop_wire::RemoteBackend::connect(
+            loop_wire::socket::unix(stream),
+            loop_protocol::rpc::PeerInfo {
+                name: "test".into(),
+                version: "0".into(),
+            },
+            std::sync::Arc::new(NoHost) as std::sync::Arc<dyn HostServices>,
+        )
+        .await
+        .unwrap();
+        let offered = backend.capabilities();
+        assert_eq!(offered.tool_lock, Some(loop_protocol::ToolLock::Chat));
+        assert!(!offered.local_shell && !offered.workflow);
+        drop(backend);
+        let output = run(&agent, &["runtime", "status"]).await;
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("tool lock: chat"), "{text}");
+        let output = run(&agent, &["runtime", "status", "--json"]).await;
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(json["tool_lock"], "chat");
+        signal(&child, "-TERM");
+        child.wait().await.unwrap();
+    })
+    .await
+    .expect("test timed out");
+}
+
 struct NoHost;
 #[async_trait::async_trait]
 impl loop_protocol::HostServices for NoHost {
@@ -202,6 +376,8 @@ fn loop_cmd(agent: &Path, args: &[&str]) -> Command {
         .env("LOOP_CODING_AGENT_SESSION_DIR", agent.join("sessions"))
         .env_remove("LOOP_DEBUG")
         .env_remove("RUST_LOG")
+        .env_remove("LOOP_TOOL_LOCK")
+        .env_remove("LOOP_TOOL_LOCK_ROOT")
         .current_dir(agent)
         .stdin(Stdio::null())
         .kill_on_drop(true);
@@ -375,6 +551,193 @@ async fn an_invalid_limit_in_settings_stops_startup_and_names_its_key() {
             assert!(stderr.contains(key), "{json}: {stderr}");
             assert!(!agent.join("run/runtime.sock").exists());
         }
+    })
+    .await
+    .expect("test timed out");
+}
+
+/// Settings with two custom models, `alpha` the saved default, served by a
+/// local fake `/v1/models` so an unknown model fails with a plain answer.
+fn model_settings(base_url: &str) -> String {
+    format!(
+        r#"{{
+  "defaultProvider": "fake",
+  "defaultModel": "alpha",
+  "providers": [{{
+    "id": "fake", "name": "Fake", "baseUrl": "{base_url}/v1",
+    "models": [{{"id": "alpha"}}, {{"id": "beta"}}]
+  }}]
+}}"#
+    )
+}
+
+fn models_server() -> loop_test_support::FakeHttpServer {
+    loop_test_support::FakeHttpServer::start(|request| match request.path.as_str() {
+        "/v1/models" => {
+            loop_test_support::FakeResponse::json(r#"{"data":[{"id":"alpha"},{"id":"beta"}]}"#)
+        }
+        _ => loop_test_support::FakeResponse::new(404, "text/plain", "nope"),
+    })
+}
+
+/// The permission mode of the newest Session, read over the socket.
+async fn newest_mode(agent: &Path) -> String {
+    use loop_wire::RuntimeAdmin;
+    let remote = connect_runtime(agent).await;
+    let mut sessions = remote.list().await.unwrap();
+    sessions.sort_by_key(|s| s.created_ms);
+    let newest = sessions.pop().unwrap();
+    let result = remote
+        .permission_mode(loop_protocol::admin::PermissionModeParams {
+            session: newest.r#ref,
+            mode: None,
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    remote.disconnect();
+    result.mode
+}
+
+async fn connect_runtime(agent: &Path) -> std::sync::Arc<loop_wire::RemoteBackend> {
+    loop_cli::runtime_launch::connect(
+        &loop_cli::runtime_launch::Target::Unix(agent.join("run/runtime.sock")),
+        None,
+        std::sync::Arc::new(loop_cli::surface_client::RemoteHost::default()),
+    )
+    .await
+    .unwrap()
+}
+
+/// The model of the newest Session, read over the socket.
+async fn newest_model(agent: &Path) -> Option<String> {
+    use loop_protocol::ModelControl;
+    let remote = connect_runtime(agent).await;
+    let mut sessions = remote.list().await.unwrap();
+    sessions.sort_by_key(|s| s.created_ms);
+    let newest = sessions.pop().unwrap();
+    let choices = remote.models(&newest.r#ref).await.unwrap();
+    remote.disconnect();
+    choices.current
+}
+
+async fn new_session(agent: &Path, extra: &[&str]) -> std::process::Output {
+    let mut args = vec!["session", "new"];
+    args.extend_from_slice(extra);
+    run(agent, &args).await
+}
+
+#[tokio::test]
+async fn runtime_flags_set_the_default_and_session_flags_override_it() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let (_dir, agent) = agent_dir();
+        let socket = agent.join("run/runtime.sock");
+        let server = models_server();
+        write_settings(&agent, &model_settings(server.base_url()));
+
+        // No flags: the saved default.
+        let mut child = serve(&agent, &[]).spawn().unwrap();
+        wait_for(&socket, &mut child).await;
+        let output = new_session(&agent, &[]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_model(&agent).await.as_deref(), Some("fake/alpha"));
+        signal(&child, "-TERM");
+        child.wait().await.unwrap();
+
+        // Runtime flags replace the saved default for its new Sessions.
+        let mut child = serve(&agent, &["--provider", "fake", "--model", "beta"])
+            .spawn()
+            .unwrap();
+        wait_for(&socket, &mut child).await;
+        let output = new_session(&agent, &[]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_model(&agent).await.as_deref(), Some("fake/beta"));
+
+        // A Session's own flags win over the Runtime's; a bare `--model`
+        // resolves like it does in the terminal UI.
+        let output = new_session(&agent, &["--provider", "fake", "--model", "alpha"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_model(&agent).await.as_deref(), Some("fake/alpha"));
+        let output = new_session(&agent, &["--model", "fake/alpha"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_model(&agent).await.as_deref(), Some("fake/alpha"));
+
+        // An unknown choice is an error, not a fallback, and creates nothing.
+        let before = run(&agent, &["session", "list", "--json"]).await.stdout;
+        for extra in [
+            &["--provider", "fake", "--model", "nope"][..],
+            &["--model", "nope"][..],
+            &["--provider", "fake"][..],
+        ] {
+            let output = new_session(&agent, extra).await;
+            assert!(!output.status.success(), "{extra:?}: {output:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                error.contains("unknown model") || error.contains("needs --model"),
+                "{extra:?}: {error}"
+            );
+        }
+        assert_eq!(
+            run(&agent, &["session", "list", "--json"]).await.stdout,
+            before
+        );
+        signal(&child, "-TERM");
+        child.wait().await.unwrap();
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn runtime_start_refuses_an_unknown_provider_or_model() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (_dir, agent) = agent_dir();
+        let server = models_server();
+        write_settings(&agent, &model_settings(server.base_url()));
+        for (args, wanted) in [
+            (&["--model", "nope"][..], "unknown model"),
+            (
+                &["--provider", "nowhere", "--model", "alpha"][..],
+                "unknown model",
+            ),
+            (&["--provider", "fake"][..], "needs --model"),
+            (
+                &["--provider", "chatgpt", "--model", "gpt"][..],
+                "subscription",
+            ),
+        ] {
+            let output = serve(&agent, args).output().await.unwrap();
+            assert!(!output.status.success(), "{args:?}");
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(error.contains(wanted), "{args:?}: {error}");
+            assert!(!agent.join("run/runtime.sock").exists(), "{args:?}");
+        }
+    })
+    .await
+    .expect("test timed out");
+}
+
+#[tokio::test]
+async fn a_session_with_model_flags_keeps_the_runtime_permission_mode() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let (_dir, agent) = agent_dir();
+        let socket = agent.join("run/runtime.sock");
+        let server = models_server();
+        write_settings(&agent, &model_settings(server.base_url()));
+        let mut child = serve(&agent, &["--permission-mode", "read-only"])
+            .spawn()
+            .unwrap();
+        wait_for(&socket, &mut child).await;
+        let output = new_session(&agent, &[]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_mode(&agent).await, "read-only");
+        // `session new --model` sends options; they name no mode.
+        let output = new_session(&agent, &["--model", "fake/alpha"]).await;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(newest_model(&agent).await.as_deref(), Some("fake/alpha"));
+        assert_eq!(newest_mode(&agent).await, "read-only");
+        signal(&child, "-TERM");
+        child.wait().await.unwrap();
     })
     .await
     .expect("test timed out");

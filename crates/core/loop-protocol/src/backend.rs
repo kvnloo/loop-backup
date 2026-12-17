@@ -35,8 +35,25 @@ pub enum BackendError {
     Unsupported(String),
     /// The session does not exist or belongs to another backend.
     SessionNotFound(SessionKey),
+    /// The caller's expected revision is out of date; `revision` is the
+    /// current one.
+    Conflict {
+        /// The current revision.
+        revision: u64,
+    },
     /// The operation failed.
     Failed(ErrorInfo),
+    /// The transport may not call this method: a host-only method, or a
+    /// trust change, arrived on a connection without host-local authority.
+    Forbidden(String),
+    /// The Runtime's tool lock turns this operation off for every Session,
+    /// for the life of the Runtime.
+    ToolLocked {
+        /// What was refused, such as `session/shell`.
+        what: String,
+        /// The lock in force.
+        lock: crate::ToolLock,
+    },
 }
 
 impl BackendError {
@@ -52,7 +69,19 @@ impl fmt::Display for BackendError {
             Self::Busy => f.write_str("a turn is already running"),
             Self::Unsupported(what) => write!(f, "not supported by this agent: {what}"),
             Self::SessionNotFound(key) => write!(f, "session not found: {key}"),
+            Self::Conflict { revision } => write!(
+                f,
+                "the Session changed meanwhile (now at revision {revision}); read it again"
+            ),
             Self::Failed(info) => f.write_str(&info.message),
+            Self::Forbidden(method) => write!(
+                f,
+                "{method} is only available on the Runtime host; run it there"
+            ),
+            Self::ToolLocked { what, lock } => write!(
+                f,
+                "{what} is off: this Runtime runs with the `{lock}` tool lock"
+            ),
         }
     }
 }
@@ -60,10 +89,16 @@ impl fmt::Display for BackendError {
 impl std::error::Error for BackendError {}
 
 /// How to open a session.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(default)]
 pub struct SessionSpec {
+    /// Per-run startup choices; ignored by legacy backends.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<SessionOptions>,
+    /// Caller environment for tools; omitted means use the host defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub env: Option<std::collections::BTreeMap<String, String>>,
     /// Absolute working directory for the session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<PathBuf>,
@@ -206,15 +241,44 @@ pub struct ModelChoices {
     pub current: Option<String>,
     /// Every model on offer.
     pub models: Vec<ModelChoice>,
+    /// The Session revision these choices were read at. Zero when
+    /// the backend does not track revisions.
+    pub revision: u64,
 }
 
-/// Model selection for backends that choose their own models.
+/// What a committed Session setter changed (`MutationResult` on the wire).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MutationResult {
+    /// The Session revision after the change.
+    pub revision: u64,
+    /// Sequence of the `config_changed` update that announced it; zero when
+    /// the backend publishes no such update.
+    pub seq: u64,
+    /// The change waits for the running turn to end.
+    #[serde(default)]
+    pub pending: bool,
+    /// The turn after which a pending change takes effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applies_after_turn: Option<crate::ids::TurnId>,
+}
+
+/// Model, reasoning effort and mode selection for a Session.
+///
+/// Setters take the revision the caller last read; a stale one fails with
+/// [`BackendError::Conflict`]. `None` applies the change whatever the
+/// revision is (the latest setter wins).
 #[async_trait]
 pub trait ModelControl: Send + Sync {
     /// The models the session can use.
     async fn models(&self, session: &SessionRef) -> BackendResult<ModelChoices>;
     /// Switch the session to `model` (a [`ModelChoice::id`]).
-    async fn set_model(&self, session: &SessionRef, model: &str) -> BackendResult<()>;
+    async fn set_model(
+        &self,
+        session: &SessionRef,
+        model: &str,
+        expected_revision: Option<u64>,
+    ) -> BackendResult<MutationResult>;
     /// The reasoning effort levels the session's model offers, as choices.
     async fn efforts(&self, _session: &SessionRef) -> BackendResult<ModelChoices> {
         Err(BackendError::Unsupported(
@@ -223,9 +287,28 @@ pub trait ModelControl: Send + Sync {
     }
     /// Switch the session to reasoning effort `effort` (a [`ModelChoice::id`]
     /// from [`Self::efforts`]).
-    async fn set_effort(&self, _session: &SessionRef, _effort: &str) -> BackendResult<()> {
+    async fn set_effort(
+        &self,
+        _session: &SessionRef,
+        _effort: &str,
+        _expected_revision: Option<u64>,
+    ) -> BackendResult<MutationResult> {
         Err(BackendError::Unsupported(
             "choosing a reasoning effort".into(),
+        ))
+    }
+    /// Read the Session's response-timeout override, or change it: set
+    /// `Some(ms)` (0 waits indefinitely) or clear it (`None`) to inherit the
+    /// default. A change during a turn applies to the next one. It never
+    /// changes the default for new Sessions.
+    async fn ttfb(
+        &self,
+        _session: &SessionRef,
+        _change: Option<Option<u64>>,
+        _expected_revision: Option<u64>,
+    ) -> BackendResult<crate::rpc::TtfbResult> {
+        Err(BackendError::Unsupported(
+            "changing the response timeout".into(),
         ))
     }
     /// The approval and sandbox modes the session offers, as choices.
@@ -234,7 +317,12 @@ pub trait ModelControl: Send + Sync {
     }
     /// Switch the session to mode `mode` (a [`ModelChoice::id`] from
     /// [`Self::modes`]).
-    async fn set_mode(&self, _session: &SessionRef, _mode: &str) -> BackendResult<()> {
+    async fn set_mode(
+        &self,
+        _session: &SessionRef,
+        _mode: &str,
+        _expected_revision: Option<u64>,
+    ) -> BackendResult<MutationResult> {
         Err(BackendError::Unsupported("choosing a mode".into()))
     }
 }
@@ -343,13 +431,23 @@ pub trait HostTerminals: Send + Sync {
     async fn release(&self, session: &SessionRef, terminal_id: &str) -> BackendResult<()>;
 }
 
-/// Result of compacting a conversation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of compacting a conversation (`session/compact`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CompactionReport {
     /// Estimated tokens before compaction, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_before: Option<u64>,
     /// The summary that replaced the earlier conversation.
     pub summary: String,
+    /// The committed branch revision after compaction; 0 when the backend
+    /// does not count branch changes.
+    #[serde(default)]
+    pub branch_revision: u64,
+    /// The update sequence that announced the compaction; 0 when the
+    /// backend keeps no ordered Event Log.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 /// Shrink a session's context by summarizing it.
@@ -364,7 +462,7 @@ pub trait Compaction: Send + Sync {
 }
 
 /// Token counts and a readable report for a session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatsSummary {
     /// All tokens billed in the session.
     pub total_tokens: u64,
@@ -374,6 +472,10 @@ pub struct StatsSummary {
     pub context_window: Option<u64>,
     /// Multi-line report for display.
     pub report: String,
+    /// Idle, busy or parked, when the backend knows better than `is_busy`.
+    pub turn_state: Option<String>,
+    /// Usage of the latest model call, when known.
+    pub usage: Option<crate::update::Usage>,
 }
 
 /// Session statistics.
@@ -383,20 +485,97 @@ pub trait SessionStats: Send + Sync {
     async fn stats(&self, session: &SessionRef) -> BackendResult<StatsSummary>;
 }
 
-/// Output of a command run for the user.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Output of a command run for the user (`session/shell`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ShellResult {
-    /// Standard output.
+    /// Standard output, at most [`SHELL_OUTPUT_LIMIT`] bytes.
     pub stdout: String,
-    /// Standard error.
+    /// Standard error, at most [`SHELL_OUTPUT_LIMIT`] bytes.
     pub stderr: String,
     /// Exit code.
     pub exit_code: i32,
+    /// A stream was cut at [`SHELL_OUTPUT_LIMIT`].
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// The most output `session/shell` keeps per stream, in bytes.
+pub const SHELL_OUTPUT_LIMIT: usize = 1024 * 1024;
+
+impl ShellResult {
+    /// Cut each stream to [`SHELL_OUTPUT_LIMIT`] on a character boundary,
+    /// marking the result truncated when anything was cut.
+    pub fn bounded(mut self) -> Self {
+        for stream in [&mut self.stdout, &mut self.stderr] {
+            if stream.len() > SHELL_OUTPUT_LIMIT {
+                let mut end = SHELL_OUTPUT_LIMIT;
+                while !stream.is_char_boundary(end) {
+                    end -= 1;
+                }
+                stream.truncate(end);
+                self.truncated = true;
+            }
+        }
+        self
+    }
+}
+
+/// Check a requested shell timeout against the host's `max_ms` (its
+/// `bash.maxTimeoutMs`): the maximum when none is named, and a failure for
+/// zero or more than the maximum.
+pub fn shell_timeout(requested: Option<u64>, max_ms: u64) -> BackendResult<u64> {
+    match requested {
+        None => Ok(max_ms),
+        Some(ms) if (1..=max_ms).contains(&ms) => Ok(ms),
+        Some(_) => Err(BackendError::failed(
+            ErrorCategory::Agent,
+            format!("the shell timeout must be between 1 and {max_ms} ms"),
+        )),
+    }
 }
 
 /// Run a command the user typed, in the session's execution environment.
 #[async_trait]
 pub trait LocalShell: Send + Sync {
-    /// Run `command` and wait for it to finish.
-    async fn run(&self, session: &SessionRef, command: &str) -> BackendResult<ShellResult>;
+    /// Run `command` and wait for it to finish, for at most `timeout_ms`;
+    /// by default the host's bash maximum (see [`shell_timeout`]). Output is
+    /// bounded per stream.
+    async fn run(
+        &self,
+        session: &SessionRef,
+        command: &str,
+        timeout_ms: Option<u64>,
+    ) -> BackendResult<ShellResult>;
+}
+
+impl std::fmt::Debug for SessionSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionSpec")
+            .field("cwd", &self.cwd)
+            .field("name", &self.name)
+            .field("env_keys", &self.env.as_ref().map(|env| env.len()))
+            .finish()
+    }
+}
+
+/// Startup overrides for a native Runtime Session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct SessionOptions {
+    /// Provider override.
+    pub provider: Option<String>,
+    /// Model override.
+    pub model: Option<String>,
+    /// Replace the system prompt.
+    pub system_prompt: Option<String>,
+    /// Append to the system prompt.
+    pub append_system_prompt: Option<String>,
+    /// Skip context discovery.
+    pub no_context_files: bool,
+    /// Disable web tools for this Session.
+    pub no_web: bool,
+    /// Explicit permission mode.
+    pub permission_mode: Option<String>,
 }

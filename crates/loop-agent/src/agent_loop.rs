@@ -11,6 +11,10 @@ use loop_ai::{
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
+use crate::harness::compaction::{
+    context_tokens, fixed_overhead, fixed_overhead_estimate, is_context_overflow_error,
+    should_compact, AutoCompactionError, CompactionTrigger,
+};
 use crate::stream_fn::{resolve_stream_fn, StreamFn};
 use crate::telemetry::{
     preflight_span, record_tool_result, tool_span, turn_span, GenerationObserver, RunObserver,
@@ -18,13 +22,18 @@ use crate::telemetry::{
 use crate::types::{
     AfterToolCallContext, AgentContext, AgentEvent, AgentEventSink, AgentLoopConfig,
     AgentLoopTurnUpdate, AgentMessage, AgentTool, AgentToolResult, AgentToolUpdateCallback,
-    BeforeToolCallContext, BeforeToolCallResult, ToolExecutionMode,
+    BeforeToolCallContext, BeforeToolCallResult, CompactionRequest, LoopCompaction,
+    ToolExecutionMode,
 };
 
 /// Observational event stream (Unpin).
 pub type AgentEventStream = tokio_stream::wrappers::UnboundedReceiverStream<AgentEvent>;
 
 /// Start an observational agent loop with new prompt messages.
+///
+/// If `stream_fn` is `None` and no default is installed, the stream carries the
+/// prompts, one assistant message with `stop_reason` `error`, and then
+/// `agent_end` with the prompts first.
 pub fn agent_loop(
     prompts: Vec<AgentMessage>,
     context: AgentContext,
@@ -33,7 +42,13 @@ pub fn agent_loop(
     stream_fn: Option<StreamFn>,
 ) -> AgentEventStream {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let stream_fn = resolve_stream_fn(stream_fn);
+    let stream_fn = match resolve_stream_fn(stream_fn) {
+        Ok(stream_fn) => stream_fn,
+        Err(error) => {
+            send_setup_failure(&tx, prompts, &config.model, &error);
+            return tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        }
+    };
     tokio::spawn(
         async move {
             let emit: AgentEventSink = Arc::new(move |event| {
@@ -50,6 +65,10 @@ pub fn agent_loop(
 }
 
 /// Continue an observational loop from existing context (no new prompt).
+///
+/// If the context cannot be continued, the stream ends with no event. Else, if
+/// `stream_fn` is `None` and no default is installed, the stream carries one
+/// assistant message with `stop_reason` `error` and then `agent_end`.
 pub fn agent_loop_continue(
     context: AgentContext,
     config: AgentLoopConfig,
@@ -57,7 +76,16 @@ pub fn agent_loop_continue(
     stream_fn: Option<StreamFn>,
 ) -> AgentEventStream {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let stream_fn = resolve_stream_fn(stream_fn);
+    let stream_fn = match resolve_stream_fn(stream_fn) {
+        Ok(stream_fn) => stream_fn,
+        Err(_) if check_can_continue(&context).is_err() => {
+            return tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        }
+        Err(error) => {
+            send_setup_failure(&tx, Vec::new(), &config.model, &error);
+            return tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        }
+    };
     tokio::spawn(
         async move {
             let emit: AgentEventSink = Arc::new(move |event| {
@@ -74,6 +102,11 @@ pub fn agent_loop_continue(
 }
 
 /// Run the agent loop with an awaited event sink.
+///
+/// # Errors
+///
+/// Returns [`AgentLoopError::NoStreamFn`] before emitting any event if
+/// `stream_fn` is `None` and no default is installed.
 pub async fn run_agent_loop(
     prompts: Vec<AgentMessage>,
     context: AgentContext,
@@ -82,7 +115,7 @@ pub async fn run_agent_loop(
     cancel: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
-    let stream_fn = resolve_stream_fn(stream_fn);
+    let stream_fn = resolve_stream_fn(stream_fn)?;
     let mut new_messages = prompts.clone();
     let mut current_context = AgentContext {
         system_prompt: context.system_prompt,
@@ -121,6 +154,12 @@ pub async fn run_agent_loop(
 }
 
 /// Continue with an awaited sink.
+///
+/// # Errors
+///
+/// Returns [`AgentLoopError::CannotContinue`] if the context is empty or ends
+/// with an assistant message, and [`AgentLoopError::NoStreamFn`] if
+/// `stream_fn` is `None` and no default is installed. No event is emitted.
 pub async fn run_agent_loop_continue(
     context: AgentContext,
     config: AgentLoopConfig,
@@ -128,18 +167,9 @@ pub async fn run_agent_loop_continue(
     cancel: Option<CancellationToken>,
     stream_fn: Option<StreamFn>,
 ) -> Result<Vec<AgentMessage>, AgentLoopError> {
-    if context.messages.is_empty() {
-        return Err(AgentLoopError::CannotContinue(
-            "no messages in context".into(),
-        ));
-    }
-    if context.messages.last().map(|m| m.role()) == Some("assistant") {
-        return Err(AgentLoopError::CannotContinue(
-            "cannot continue from message role: assistant".into(),
-        ));
-    }
+    check_can_continue(&context)?;
 
-    let stream_fn = resolve_stream_fn(stream_fn);
+    let stream_fn = resolve_stream_fn(stream_fn)?;
     let mut new_messages = Vec::new();
     let mut current_context = context;
 
@@ -171,6 +201,67 @@ pub enum AgentLoopError {
     /// Continue validation failed.
     #[error("cannot continue: {0}")]
     CannotContinue(String),
+    /// No stream fn was passed and no default is installed.
+    #[error("no stream fn: pass one or call set_default_stream_fn")]
+    NoStreamFn,
+}
+
+/// Check that `context` can be continued: it has messages and does not end
+/// with an assistant message.
+fn check_can_continue(context: &AgentContext) -> Result<(), AgentLoopError> {
+    if context.messages.is_empty() {
+        return Err(AgentLoopError::CannotContinue(
+            "no messages in context".into(),
+        ));
+    }
+    if context.messages.last().map(|m| m.role()) == Some("assistant") {
+        return Err(AgentLoopError::CannotContinue(
+            "cannot continue from message role: assistant".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Report a failure found before the loop could start on an observational
+/// stream, in the order of a normal run: the prompts, one assistant message
+/// with `stop_reason` `error`, then `agent_end` with the prompts first.
+fn send_setup_failure(
+    tx: &tokio::sync::mpsc::UnboundedSender<AgentEvent>,
+    prompts: Vec<AgentMessage>,
+    model: &loop_ai::Model,
+    error: &AgentLoopError,
+) {
+    let mut message = AssistantMessage::pending(model);
+    message.stop_reason = StopReason::Error;
+    message.error_message = Some(error.to_string());
+    let message = AgentMessage::assistant(message);
+    let mut events = vec![AgentEvent::AgentStart, AgentEvent::TurnStart];
+    for prompt in &prompts {
+        events.push(AgentEvent::MessageStart {
+            message: prompt.clone(),
+        });
+        events.push(AgentEvent::MessageEnd {
+            message: prompt.clone(),
+        });
+    }
+    let mut messages = prompts;
+    messages.push(message.clone());
+    events.extend([
+        AgentEvent::MessageStart {
+            message: message.clone(),
+        },
+        AgentEvent::MessageEnd {
+            message: message.clone(),
+        },
+        AgentEvent::TurnEnd {
+            message,
+            tool_results: vec![],
+        },
+        AgentEvent::AgentEnd { messages },
+    ]);
+    for event in events {
+        let _ = tx.send(event);
+    }
 }
 
 async fn emit_ev(emit: &AgentEventSink, event: AgentEvent) {
@@ -275,6 +366,22 @@ async fn run_loop_observed(
     result
 }
 
+/// How many times one prompt may ask the model to continue after it stopped
+/// on its output limit with no tool call.
+const MAX_LENGTH_CONTINUATIONS: u32 = 3;
+
+/// The user turn sent after a response stopped on the output limit.
+pub const LENGTH_CONTINUE_PROMPT: &str = "Your last response stopped at the output token limit. \
+Continue from where you stopped. Do not repeat what you already wrote.";
+
+/// Whether a length stop means the context window is full, not that the
+/// answer was long: asking to continue would only fail again.
+fn context_full(model: &loop_ai::Model, message: &AssistantMessage) -> bool {
+    message.usage.output == 0
+        || loop_ai::is_context_overflow(model, message)
+        || message.raw_stop_reason.as_deref() == Some("model_context_window_exceeded")
+}
+
 async fn run_loop(
     current_context: &mut AgentContext,
     new_messages: &mut Vec<AgentMessage>,
@@ -285,6 +392,20 @@ async fn run_loop(
 ) -> Result<(), AgentLoopError> {
     let mut first_turn = true;
     let mut turn_index = 0u64;
+    let mut length_continuations = 0u32;
+    let mut compaction = CompactionState {
+        usage_valid_from: config.compaction.as_ref().map_or(0, |c| c.usage_valid_from),
+        threshold_failed: false,
+        compactions: 0,
+        overhead_estimate: fixed_overhead_estimate(
+            &current_context.system_prompt,
+            &current_context
+                .tools
+                .as_ref()
+                .map(|ts| ts.iter().map(|t| t.to_llm_tool()).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    };
     let mut pending_messages = if let Some(getter) = &config.get_steering_messages {
         getter().await
     } else {
@@ -324,10 +445,16 @@ async fn run_loop(
                 }
             }
 
-            let message =
-                stream_assistant_response(current_context, &config, cancel, emit, stream_fn)
-                    .instrument(turn.clone())
-                    .await;
+            let message = request_with_compaction(
+                current_context,
+                &config,
+                &mut compaction,
+                cancel,
+                emit,
+                stream_fn,
+            )
+            .instrument(turn.clone())
+            .await;
             new_messages.push(AgentMessage::assistant(message.clone()));
 
             if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
@@ -405,6 +532,8 @@ async fn run_loop(
                 {
                     if let Some(ctx) = context {
                         *current_context = ctx;
+                        // Usage on the replaced messages may not describe them.
+                        compaction.usage_valid_from = current_context.messages.len();
                     }
                     if let Some(model) = model {
                         config.model = model;
@@ -433,6 +562,19 @@ async fn run_loop(
             } else {
                 Vec::new()
             };
+
+            // A response cut at the output limit with no tool call would end
+            // the run with a half answer: ask the model to go on, a few times.
+            if message.stop_reason == StopReason::Length
+                && tool_calls.is_empty()
+                && pending_messages.is_empty()
+                && length_continuations < MAX_LENGTH_CONTINUATIONS
+                && !cancel.is_some_and(CancellationToken::is_cancelled)
+                && !context_full(&config.model, &message)
+            {
+                length_continuations += 1;
+                pending_messages.push(AgentMessage::user_text(LENGTH_CONTINUE_PROMPT));
+            }
         }
 
         let follow_up = if let Some(getter) = &config.get_follow_up_messages {
@@ -441,6 +583,7 @@ async fn run_loop(
             Vec::new()
         };
         if !follow_up.is_empty() {
+            length_continuations = 0;
             pending_messages = follow_up;
             continue;
         }
@@ -457,6 +600,235 @@ async fn run_loop(
     Ok(())
 }
 
+/// Automatic compaction state of one run.
+struct CompactionState {
+    /// Assistant usage before this context index predates a compaction.
+    usage_valid_from: usize,
+    /// Compaction before a request cannot help in this run (it failed, or
+    /// the window is too small): later requests do not try again. An
+    /// overflow still gets its one recovery.
+    threshold_failed: bool,
+    /// Automatic compactions in this run that asked the model for a
+    /// summary. Compactions that only shorten tool outputs are free; their
+    /// own rule stops them when they free too little.
+    compactions: u32,
+    /// Estimated tokens of the system prompt and tool definitions.
+    overhead_estimate: u64,
+}
+
+/// Most automatic compactions with a summary request in one run, so a
+/// context that compaction cannot shrink never pays for summaries without
+/// end.
+pub const MAX_COMPACTIONS_PER_RUN: u32 = 8;
+
+/// One model request, with automatic compaction around it:
+///
+/// - before the request, compact when the context is within the reserve of
+///   the window (a failure is a notice; the request is still sent);
+/// - when the provider refuses the request as too long, compact once and
+///   send it once more. If that compaction fails, or the retry overflows
+///   too, the turn ends with the error.
+///
+/// The response's `MessageEnd` is emitted only for the response that is
+/// kept, so a refused request never reaches the Session tree.
+async fn request_with_compaction(
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    state: &mut CompactionState,
+    cancel: Option<&CancellationToken>,
+    emit: &AgentEventSink,
+    stream_fn: &StreamFn,
+) -> AssistantMessage {
+    let Some(compaction) = config.compaction.as_ref().filter(|c| c.settings.enabled) else {
+        return stream_assistant_response(context, config, cancel, emit, stream_fn).await;
+    };
+    let window = config.model.context_window;
+
+    // An unknown window (0) has no threshold; overflow recovery still works.
+    if window > 0 && !state.threshold_failed && state.compactions < MAX_COMPACTIONS_PER_RUN {
+        let tokens = context_tokens(
+            &context.messages,
+            state.usage_valid_from,
+            &context.system_prompt,
+        );
+        if should_compact(tokens, window, &compaction.settings) {
+            match compact_context(
+                context,
+                config,
+                compaction,
+                state,
+                cancel,
+                emit,
+                CompactionTrigger::Threshold,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(AutoCompactionError::Cancelled) => {
+                    return finish_response(
+                        context,
+                        aborted_response(&config.model),
+                        false,
+                        false,
+                        emit,
+                    )
+                    .await;
+                }
+                // Nothing older to cut yet: later rounds may have some.
+                Err(AutoCompactionError::NothingToCompact) => {}
+                Err(error) => {
+                    state.threshold_failed = true;
+                    tracing::warn!(%error, "automatic compaction failed");
+                    emit_ev(
+                        emit,
+                        AgentEvent::Progress {
+                            message: format!("automatic compaction is off for this turn: {error}"),
+                        },
+                    )
+                    .await;
+                }
+            }
+        }
+    }
+
+    let (message, pushed, announced) =
+        stream_attempt(context, config, cancel, emit, stream_fn).await;
+    if !is_context_overflow_error(&config.model, &message)
+        || cancel.is_some_and(CancellationToken::is_cancelled)
+    {
+        return finish_response(context, message, pushed, announced, emit).await;
+    }
+
+    // The refused request leaves no trace in the context.
+    if pushed {
+        context.messages.pop();
+    }
+    // Whether clients have an open message (a `MessageStart` of the newest
+    // attempt): the error then ends it rather than starting another.
+    let mut open = announced;
+    let failure = if state.compactions >= MAX_COMPACTIONS_PER_RUN {
+        let reason = message.error_message.clone().unwrap_or_default();
+        format!(
+            "The context is too long for the model and this turn already asked for {MAX_COMPACTIONS_PER_RUN} summaries: {reason}"
+        )
+    } else {
+        match compact_context(
+            context,
+            config,
+            compaction,
+            state,
+            cancel,
+            emit,
+            CompactionTrigger::Overflow,
+        )
+        .await
+        {
+            Ok(()) => {
+                let (retry, pushed, announced) =
+                    stream_attempt(context, config, cancel, emit, stream_fn).await;
+                if !is_context_overflow_error(&config.model, &retry) {
+                    return finish_response(context, retry, pushed, announced, emit).await;
+                }
+                let reason = retry.error_message.clone().unwrap_or_default();
+                if pushed {
+                    context.messages.pop();
+                }
+                open = announced;
+                format!(
+                    "The context is still too long for the model after automatic compaction: {reason}"
+                )
+            }
+            Err(AutoCompactionError::Cancelled) => {
+                return finish_response(
+                    context,
+                    aborted_response(&config.model),
+                    false,
+                    false,
+                    emit,
+                )
+                .await;
+            }
+            Err(error) => {
+                let reason = message.error_message.clone().unwrap_or_default();
+                format!(
+                    "The context is too long for the model and automatic compaction failed ({error}): {reason}"
+                )
+            }
+        }
+    };
+    let mut failed = message;
+    failed.stop_reason = StopReason::Error;
+    failed.error_message = Some(failure);
+    finish_response(context, failed, false, open, emit).await
+}
+
+/// Compact `context` through the run's [`CompactContextFn`] and report it.
+async fn compact_context(
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    compaction: &LoopCompaction,
+    state: &mut CompactionState,
+    cancel: Option<&CancellationToken>,
+    emit: &AgentEventSink,
+    trigger: CompactionTrigger,
+) -> Result<(), AutoCompactionError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(AutoCompactionError::Cancelled);
+    }
+    let overhead = fixed_overhead(
+        &context.messages,
+        state.usage_valid_from,
+        state.overhead_estimate,
+    );
+    let window = config.model.context_window;
+    let reserve = compaction.settings.reserve_tokens;
+    if trigger == CompactionTrigger::Threshold && window > 0 && window <= reserve + overhead {
+        return Err(AutoCompactionError::WindowTooSmall {
+            window,
+            reserve,
+            overhead,
+        });
+    }
+    let outcome = (compaction.compact)(CompactionRequest {
+        messages: context.messages.clone(),
+        trigger,
+        model: config.model.clone(),
+        cancel: cancel.cloned(),
+        overhead_tokens: overhead,
+        emit: Some(Arc::clone(emit)),
+    })
+    .await?;
+    if outcome.summarized {
+        state.compactions += 1;
+    }
+    if trigger == CompactionTrigger::Overflow {
+        // The context changed: the threshold may help again.
+        state.threshold_failed = false;
+    }
+    context.messages = outcome.messages;
+    state.usage_valid_from = context.messages.len();
+    emit_ev(
+        emit,
+        AgentEvent::Progress {
+            message: format!(
+                "context compacted: ~{} to ~{} tokens",
+                outcome.tokens_before + overhead,
+                outcome.tokens_after + overhead
+            ),
+        },
+    )
+    .await;
+    Ok(())
+}
+
+/// The response of a request that a cancel stopped before it was sent.
+fn aborted_response(model: &loop_ai::Model) -> AssistantMessage {
+    let mut message = AssistantMessage::pending(model);
+    message.stop_reason = StopReason::Aborted;
+    message.error_message = Some("aborted".into());
+    message
+}
+
 async fn stream_assistant_response(
     context: &mut AgentContext,
     config: &AgentLoopConfig,
@@ -464,6 +836,61 @@ async fn stream_assistant_response(
     emit: &AgentEventSink,
     stream_fn: &StreamFn,
 ) -> AssistantMessage {
+    let (message, pushed, announced) =
+        stream_attempt(context, config, cancel, emit, stream_fn).await;
+    finish_response(context, message, pushed, announced, emit).await
+}
+
+/// Record the final response: in the context (replacing its streamed
+/// partial when `pushed`) and as `MessageEnd`, after a `MessageStart` unless
+/// one was `announced`.
+async fn finish_response(
+    context: &mut AgentContext,
+    final_message: AssistantMessage,
+    pushed: bool,
+    announced: bool,
+    emit: &AgentEventSink,
+) -> AssistantMessage {
+    if pushed {
+        if let Some(last) = context.messages.last_mut() {
+            *last = AgentMessage::assistant(final_message.clone());
+        }
+    } else {
+        context
+            .messages
+            .push(AgentMessage::assistant(final_message.clone()));
+    }
+    if !announced {
+        emit_ev(
+            emit,
+            AgentEvent::MessageStart {
+                message: AgentMessage::assistant(final_message.clone()),
+            },
+        )
+        .await;
+    }
+    emit_ev(
+        emit,
+        AgentEvent::MessageEnd {
+            message: AgentMessage::assistant(final_message.clone()),
+        },
+    )
+    .await;
+    final_message
+}
+
+/// Send one request and stream its response. Returns the final message,
+/// whether its partial was pushed to the context, and whether its
+/// `MessageStart` was sent. `MessageStart` waits for the first content, so a
+/// request refused before any content (a context-length error) shows no
+/// message; [`finish_response`] completes it.
+async fn stream_attempt(
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    cancel: Option<&CancellationToken>,
+    emit: &AgentEventSink,
+    stream_fn: &StreamFn,
+) -> (AssistantMessage, bool, bool) {
     let mut messages = context.messages.clone();
     if let Some(transform) = &config.transform_context {
         messages = transform(messages, cancel.cloned()).await;
@@ -511,6 +938,7 @@ async fn stream_assistant_response(
     let mut stream = response;
     let mut partial_message: Option<AssistantMessage> = None;
     let mut added_partial = false;
+    let mut announced = false;
 
     while let Some(event) = stream.next().await {
         generation.on_event(&event);
@@ -521,13 +949,6 @@ async fn stream_assistant_response(
                     .messages
                     .push(AgentMessage::assistant(partial.clone()));
                 added_partial = true;
-                emit_ev(
-                    emit,
-                    AgentEvent::MessageStart {
-                        message: AgentMessage::assistant(partial.clone()),
-                    },
-                )
-                .await;
             }
             AssistantMessageEvent::TextStart { partial, .. }
             | AssistantMessageEvent::TextDelta { partial, .. }
@@ -538,6 +959,16 @@ async fn stream_assistant_response(
             | AssistantMessageEvent::ToolcallStart { partial, .. }
             | AssistantMessageEvent::ToolcallDelta { partial, .. }
             | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
+                if let Some(started) = partial_message.as_ref().filter(|_| !announced) {
+                    announced = true;
+                    emit_ev(
+                        emit,
+                        AgentEvent::MessageStart {
+                            message: AgentMessage::assistant(started.clone()),
+                        },
+                    )
+                    .await;
+                }
                 if partial_message.is_some() {
                     partial_message = Some(partial.clone());
                     if let Some(last) = context.messages.last_mut() {
@@ -559,30 +990,7 @@ async fn stream_assistant_response(
 
     let final_message = stream.result().await;
     generation.finish(&final_message);
-    if added_partial {
-        if let Some(last) = context.messages.last_mut() {
-            *last = AgentMessage::assistant(final_message.clone());
-        }
-    } else {
-        context
-            .messages
-            .push(AgentMessage::assistant(final_message.clone()));
-        emit_ev(
-            emit,
-            AgentEvent::MessageStart {
-                message: AgentMessage::assistant(final_message.clone()),
-            },
-        )
-        .await;
-    }
-    emit_ev(
-        emit,
-        AgentEvent::MessageEnd {
-            message: AgentMessage::assistant(final_message.clone()),
-        },
-    )
-    .await;
-    final_message
+    (final_message, added_partial, announced)
 }
 
 struct ExecutedToolCallBatch {
@@ -1013,6 +1421,13 @@ async fn prepare_tool_call_inner(
     }
 }
 
+/// The latest progress update of a running tool, waiting to be emitted.
+enum UpdateSlot {
+    Empty,
+    Update(Box<AgentToolResult>),
+    Done,
+}
+
 struct ExecutedOutcome {
     result: AgentToolResult,
     is_error: bool,
@@ -1026,30 +1441,58 @@ async fn execute_prepared_tool_call(
     emit: &AgentEventSink,
     config: &AgentLoopConfig,
 ) -> ExecutedOutcome {
+    // Progress updates go through one slot that holds only the latest (bash
+    // sends its whole output each time), emitted in order before the tool's
+    // end: a task per update could land after the end and show a finished
+    // call as running again, and a queue could grow behind a slow listener.
     let accepting = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let accepting_cb = Arc::clone(&accepting);
-    let emit_cb = Arc::clone(emit);
-    let tool_call_id = tool_call.id.clone();
-    let tool_name = tool_call.name.clone();
-    let args_for_cb = tool_call.arguments.clone();
-
-    let on_update: AgentToolUpdateCallback = Arc::new(move |partial| {
-        if !accepting_cb.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-        let emit = Arc::clone(&emit_cb);
-        let tool_call_id = tool_call_id.clone();
-        let tool_name = tool_name.clone();
-        let args = args_for_cb.clone();
+    let slot = Arc::new((
+        parking_lot::Mutex::new(UpdateSlot::Empty),
+        tokio::sync::Notify::new(),
+    ));
+    let forward = {
+        let emit = Arc::clone(emit);
+        let slot = Arc::clone(&slot);
+        let tool_call_id = tool_call.id.clone();
+        let tool_name = tool_call.name.clone();
+        let args = tool_call.arguments.clone();
         tokio::spawn(async move {
-            emit(AgentEvent::ToolExecutionUpdate {
-                tool_call_id,
-                tool_name,
-                args,
-                partial_result: partial,
-            })
-            .await;
-        });
+            loop {
+                let next = {
+                    let mut guard = slot.0.lock();
+                    match &*guard {
+                        UpdateSlot::Done => UpdateSlot::Done,
+                        _ => std::mem::replace(&mut *guard, UpdateSlot::Empty),
+                    }
+                };
+                match next {
+                    UpdateSlot::Empty => slot.1.notified().await,
+                    // A tool may keep its callback alive: `Done` ends the wait.
+                    UpdateSlot::Done => break,
+                    UpdateSlot::Update(partial) => {
+                        emit(AgentEvent::ToolExecutionUpdate {
+                            tool_call_id: tool_call_id.clone(),
+                            tool_name: tool_name.clone(),
+                            args: args.clone(),
+                            partial_result: *partial,
+                        })
+                        .await;
+                    }
+                }
+            }
+        })
+    };
+    let accepting_cb = Arc::clone(&accepting);
+    let slot_cb = Arc::clone(&slot);
+    let on_update: AgentToolUpdateCallback = Arc::new(move |partial| {
+        if accepting_cb.load(std::sync::atomic::Ordering::SeqCst) {
+            let mut guard = slot_cb.0.lock();
+            if !matches!(*guard, UpdateSlot::Done) {
+                *guard = UpdateSlot::Update(Box::new(partial));
+                drop(guard);
+                slot_cb.1.notify_one();
+            }
+        }
     });
 
     let span = tool_span(
@@ -1063,6 +1506,10 @@ async fn execute_prepared_tool_call(
         .await;
 
     accepting.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The end carries the full result, so an update still waiting is dropped.
+    *slot.0.lock() = UpdateSlot::Done;
+    slot.1.notify_one();
+    let _ = forward.await;
 
     let outcome = match result {
         Ok(result) => ExecutedOutcome {

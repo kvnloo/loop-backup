@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
+use loop_agent::agent_loop::LENGTH_CONTINUE_PROMPT;
 use loop_agent::AgentMessage;
 use loop_ai::{AssistantContent, Message};
 use loop_protocol::{
@@ -180,14 +181,15 @@ pub async fn run_print(
             None => Ok(report.text.clone()),
             Some(error) => Err(anyhow::anyhow!(error)),
         };
-        *report_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(report);
+        store_report(&report_slot, report);
         traced
     })
     .await;
     if let Some(trace_id) = &outcome.trace_id {
         eprintln!("{TRACE_ID_PREFIX}{trace_id}");
     }
-    let report = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    // A poisoned slot reads as no report, without looking inside it.
+    let report = slot.lock().ok().and_then(|mut slot| slot.take());
     let Some(report) = report else {
         // The run never reached the turn.
         return outcome.result.map(|_| 1);
@@ -195,7 +197,13 @@ pub async fn run_print(
     match format {
         OutputFormat::Text => match report.end.error() {
             None => println!("{}", report.text),
-            Some(error) => eprintln!("loop: {error}"),
+            Some(error) => {
+                // A cut answer still prints what the model wrote.
+                if let Some(text) = report.partial_text() {
+                    println!("{text}");
+                }
+                eprintln!("loop: {error}");
+            }
         },
         OutputFormat::Json | OutputFormat::StreamJson => {
             print_json_line(&report.result_json(&session))
@@ -292,6 +300,12 @@ impl TurnReport {
     /// The process exit code ([`TurnEnd::exit_code`]).
     pub fn exit_code(&self) -> i32 {
         self.end.exit_code()
+    }
+
+    /// The text of an answer cut at the output limit, when there is some.
+    pub fn partial_text(&self) -> Option<&str> {
+        (self.stop == Some(StopReason::MaxTokens) && !self.text.trim().is_empty())
+            .then_some(self.text.as_str())
     }
 
     /// The `result` object for `--output-format json` and `stream-json`.
@@ -468,6 +482,8 @@ pub async fn run_turn(
     };
     // Subscribe before prompting so no update of this turn is missed.
     let mut updates = backend.subscribe();
+    let mut continued = false;
+    let mut ran_tool = false;
     let turn = match backend
         .prompt(session, vec![ContentBlock::text(prompt)])
         .await
@@ -495,16 +511,24 @@ pub async fn run_turn(
             report.text.push_str(text);
         }
         match envelope.update {
+            // The answer after a continuation prompt goes on the one cut at
+            // the output limit.
+            SessionUpdate::MessageChunk {
+                role: Role::User,
+                ref content,
+                ..
+            } => continued = content.as_text() == Some(LENGTH_CONTINUE_PROMPT),
             SessionUpdate::MessageStarted {
                 role: Role::Agent, ..
-            } => report.text.clear(),
+            } if !std::mem::take(&mut continued) => report.text.clear(),
             SessionUpdate::Usage(usage) => report.usage = Some(usage),
+            SessionUpdate::ToolCall(_) => ran_tool = true,
             SessionUpdate::TurnEnded { stop, error, .. } => {
                 report.stop = Some(stop);
                 report.end = match (error, stop) {
                     (Some(error), _) => TurnEnd::Failed(error.message),
                     (None, StopReason::Cancelled) => TurnEnd::Cancelled,
-                    (None, _) => TurnEnd::Completed,
+                    (None, stop) => completed(stop, &report.text, ran_tool),
                 };
                 // The backend saves the turn after it ends on the stream;
                 // `--print` exits right after this, so wait for that (with
@@ -519,13 +543,28 @@ pub async fn run_turn(
     report.end = match turn.outcome().await {
         TurnOutcome::Completed(stop) => {
             report.stop = Some(stop);
-            TurnEnd::Completed
+            completed(stop, &report.text, ran_tool)
         }
         TurnOutcome::Cancelled => TurnEnd::Cancelled,
         TurnOutcome::Failed(error) => TurnEnd::Failed(error.message),
         TurnOutcome::Uncertain => TurnEnd::Uncertain,
     };
     report
+}
+
+/// How a turn that ended without an error went: a turn cut at the output
+/// limit, or one with no final text and no tool call, has no full answer to
+/// print, so it fails. A turn that ran tools may end with an empty message.
+fn completed(stop: StopReason, text: &str, ran_tool: bool) -> TurnEnd {
+    if stop == StopReason::MaxTokens {
+        TurnEnd::Failed(
+            "the model stopped at its output limit (max_tokens); the answer is incomplete".into(),
+        )
+    } else if text.trim().is_empty() && !ran_tool {
+        TurnEnd::Failed("the agent ended the turn with no text".into())
+    } else {
+        TurnEnd::Completed
+    }
 }
 
 /// The assistant's text, or an error when the run stopped on error / abort.
@@ -544,6 +583,22 @@ pub fn final_text(message: &AgentMessage) -> anyhow::Result<String> {
             _ => None,
         })
         .collect())
+}
+
+/// Put `report` in `slot`, also when the lock is poisoned: the slot is
+/// overwritten and never read, and the poison is cleared after the write.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "write-only reset: the poisoned value is overwritten, never read"
+)]
+fn store_report(slot: &std::sync::Mutex<Option<TurnReport>>, report: TurnReport) {
+    let mut guard = match slot.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    *guard = Some(report);
+    drop(guard);
+    slot.clear_poison();
 }
 
 #[cfg(test)]

@@ -8,24 +8,21 @@ use super::{failed, now, LiveSession, Runtime};
 use crate::log::{Event, EventKind};
 use loop_agent::types::{AgentTool, AgentToolResult, ShouldStopAfterTurnContext};
 use loop_ai::AssistantContent;
-use loop_app_core::{
-    permissions::{Capability, Layer, LayerSource, PermissionMode, State, ToolPermission},
-    runtime::OpenedSession,
+use loop_app_core::permissions::{
+    Capability, Layer, LayerSource, PermissionMode, State, ToolPermission,
 };
+use loop_app_core::runtime::OpenedSession;
 use loop_protocol::{
     AgentBackend, BackendError, ContentBlock, SessionRef, SessionSpec, TurnOutcome,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
-        Arc, Mutex, Weak,
-    },
-};
-use std::{future::Future, pin::Pin};
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 
 /// Resolves when the call that started a child must stop.
@@ -51,7 +48,7 @@ impl LiveSession {
 }
 
 pub(super) const DEFAULT_DEPTH: u32 = 2;
-const TOOL: &str = "subagent";
+pub(super) const TOOL: &str = "subagent";
 
 /// What `open` needs to create a child Session.
 pub(super) struct ChildOpen {
@@ -174,6 +171,14 @@ pub(super) async fn confine(parent: &LiveSession, child: &OpenedSession) -> Path
         child.workspace.cwd.clone()
     };
     target.set_workspace(workspace.clone());
+    if workspace != parent.workspace {
+        // The parent's relative deny and ask rules were written for its git
+        // root and cwd: they still apply to the child's calls.
+        target.set_rule_bases(vec![
+            parent.workspace.clone(),
+            parent.opened.workspace.cwd.clone(),
+        ]);
+    }
     workspace
 }
 
@@ -186,7 +191,7 @@ pub(super) async fn offer(rt: Weak<Runtime>, live: &Arc<LiveSession>) -> Result<
         .entry(TOOL.into())
         .or_insert(ToolPermission::Allow);
     gate.set_permissions(permissions);
-    let mut tools = live.opened.harness.get_tools().await;
+    let mut tools = live.opened.harness.tools().await;
     tools.retain(|tool| tool.name != TOOL);
     tools.push(tool(rt, Arc::downgrade(live)));
     live.opened
@@ -447,8 +452,11 @@ impl Runtime {
         }
     }
 
+    /// A record of the parent's agent, made during the parent's turn: the
+    /// turn's caller, in the parent's tenant.
     async fn log_parent(&self, parent: &LiveSession, kind: EventKind) {
         let ts_ms = now();
+        let identity = parent.identity(&parent.turn_caller());
         if let Err(error) = self
             .log
             .append_batch(vec![Event {
@@ -457,6 +465,7 @@ impl Runtime {
                 turn: None,
                 ts_ms,
                 kind,
+                identity,
             }])
             .await
         {
@@ -491,6 +500,11 @@ fn last_output(answer: &str) -> String {
 
 /// The child's cwd: the parent's by default, relative paths from it, and
 /// never outside the parent's workspace.
+/// The child's folder: the parent's, or one below the parent's workspace
+/// root. Not the whole access check: opening the child applies the folder
+/// rule with the parent's access subject (`Subject::folder_actor` in
+/// `open_as`), so a child of an outside user's Session never opens in a
+/// folder of another user's Session.
 fn resolve_cwd(parent: &LiveSession, cwd: Option<&str>) -> Result<PathBuf, String> {
     let base = &parent.opened.workspace.cwd;
     let Some(cwd) = cwd else {

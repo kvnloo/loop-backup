@@ -1,6 +1,6 @@
 //! Global and project settings.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +34,19 @@ fn default_keep() -> u64 {
     20_000
 }
 
+impl CompactionSettingsJson {
+    /// The harness settings these give: automatic compaction runs when
+    /// `enabled`, `reserve_tokens` before the window, and keeps about
+    /// `keep_recent_tokens` (also for `/compact`).
+    pub fn harness_settings(&self) -> loop_agent::harness::compaction::CompactionSettings {
+        loop_agent::harness::compaction::CompactionSettings {
+            enabled: self.enabled,
+            reserve_tokens: self.reserve_tokens,
+            keep_recent_tokens: self.keep_recent_tokens,
+        }
+    }
+}
+
 impl Default for CompactionSettingsJson {
     fn default() -> Self {
         Self {
@@ -45,6 +58,11 @@ impl Default for CompactionSettingsJson {
 }
 
 /// Sandbox settings.
+///
+/// `isolation` and `runtime` are optional: unset means the platform default
+/// (Linux: `full` and `runc`; macOS: `partial`, no container runtime). Only values
+/// written in `settings.json` count as chosen by the user, so they are never filled
+/// in with defaults before saving.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SandboxSettings {
@@ -52,15 +70,46 @@ pub struct SandboxSettings {
     #[serde(default = "default_sandbox_mode")]
     pub mode: String,
     /// When `mode` is `local`: `full` or `partial`.
-    #[serde(default = "default_sandbox_isolation")]
-    pub isolation: String,
-    /// When `mode` is `local`: `runc` (default), `crun`, `runsc`, or `krun`.
-    #[serde(default = "default_sandbox_runtime")]
-    pub runtime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    /// When `mode` is `local`: `runc`, `crun`, `runsc`, or `krun` (Linux only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    /// Allow network access from sandboxed commands (default off). Not yet
+    /// enforced by the Linux Podman sandbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<bool>,
+    /// Extra paths sandboxed commands may write, besides the project. `~` is the
+    /// home directory. Not yet enforced by the Linux Podman sandbox.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_write: Vec<String>,
+    /// Deny sandboxed commands and file tools reads under the home directory,
+    /// except the project, `allowWrite`, `allowRead` and git/Rust toolchain
+    /// settings (default off; macOS Seatbelt only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_home_reads: Option<bool>,
+    /// Paths under the home directory that stay readable with
+    /// `denyHomeReads`. `~` is the home directory.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow_read: Vec<String>,
 }
 
 fn default_sandbox_mode() -> String {
     "off".into()
+}
+
+impl Default for SandboxSettings {
+    fn default() -> Self {
+        Self {
+            mode: default_sandbox_mode(),
+            isolation: None,
+            runtime: None,
+            network: None,
+            allow_write: Vec::new(),
+            deny_home_reads: None,
+            allow_read: Vec::new(),
+        }
+    }
 }
 
 /// Configuration for an external MCP server (stdio or remote HTTP).
@@ -84,30 +133,53 @@ pub struct McpServerConfig {
     pub headers: BTreeMap<String, String>,
 }
 
-fn default_sandbox_isolation() -> String {
-    "full".into()
-}
-
-fn default_sandbox_runtime() -> String {
-    "runc".into()
-}
-
-impl Default for SandboxSettings {
-    fn default() -> Self {
-        Self {
-            mode: default_sandbox_mode(),
-            isolation: default_sandbox_isolation(),
-            runtime: default_sandbox_runtime(),
-        }
-    }
-}
-
 impl SandboxSettings {
+    /// Whether sandboxed commands may use the network.
+    pub fn network(&self) -> bool {
+        self.network.unwrap_or(false)
+    }
+
+    /// Whether reads under the home directory are denied.
+    pub fn deny_home_reads(&self) -> bool {
+        self.deny_home_reads.unwrap_or(false)
+    }
+
     /// Human-readable short status (settings only; prefer harness `sandbox_info` for live details).
     pub fn display(&self) -> String {
         match self.mode.as_str() {
-            "local" => format!("local --{} --{}", self.isolation, self.runtime),
+            "local" => {
+                let builder = crate::sandbox_builder::SandboxBuilder::for_current_platform();
+                match crate::sandbox_builder::SandboxRequest::from_settings(self)
+                    .and_then(|request| builder.resolve(&request))
+                {
+                    Ok(plan) => format!("local {}", plan.label()),
+                    Err(e) => format!("local (invalid: {e})"),
+                }
+            }
             other => other.to_string(),
+        }
+    }
+
+    /// Overlay project sandbox settings. A project may enable the sandbox, never
+    /// disable it. Isolation and
+    /// runtime only when the project sets them. A project may turn network access off
+    /// but not on, and cannot add writable paths. Likewise it may turn
+    /// `denyHomeReads` on but not off, and cannot add readable paths.
+    fn overlay_project(&mut self, project: SandboxSettings) {
+        if project.deny_home_reads == Some(true) {
+            self.deny_home_reads = Some(true);
+        }
+        if project.mode == "local" {
+            self.mode = project.mode;
+        }
+        if project.isolation.is_some() {
+            self.isolation = project.isolation;
+        }
+        if project.runtime.is_some() {
+            self.runtime = project.runtime;
+        }
+        if project.network == Some(false) {
+            self.network = Some(false);
         }
     }
 }
@@ -131,7 +203,7 @@ pub struct Settings {
     /// Compaction.
     #[serde(default)]
     pub compaction: CompactionSettingsJson,
-    /// Models enabled for Ctrl+P cycling (globs).
+    /// Models enabled for Ctrl+P cycling: exact `id` or `provider/id`, no wildcards.
     #[serde(default)]
     pub enabled_models: Vec<String>,
     /// Extra skill paths / globs.
@@ -232,6 +304,38 @@ pub struct Settings {
     /// folders). A command-line flag overrides each.
     #[serde(default, skip_serializing_if = "RuntimeSettings::is_empty")]
     pub runtime: RuntimeSettings,
+    /// `tools` settings (global only; see [`ToolsSettings`]).
+    #[serde(default, skip_serializing_if = "ToolsSettings::is_empty")]
+    pub tools: ToolsSettings,
+    /// Notices about project settings that Loop ignored. Set by
+    /// [`Settings::merge_project`]; never read from or written to a file.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_notices: Vec<String>,
+    /// Top-level keys the file this value was loaded from names. `None` for a
+    /// value built in code or parsed from a string: `merge_project` then
+    /// treats a key as set when it differs from its default.
+    /// Public only so `..Settings::default()` keeps working in other crates.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub explicit_keys: Option<BTreeSet<String>>,
+}
+
+/// `tools` settings. Global only: a project settings file cannot set them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolsSettings {
+    /// Environment variable names that stay in the environment of the `bash`
+    /// tool and `!shell` commands, although Loop removes provider keys and
+    /// Runtime tokens by default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_env: Vec<String>,
+}
+
+impl ToolsSettings {
+    fn is_empty(&self) -> bool {
+        self.pass_env.is_empty()
+    }
 }
 
 /// `runtime` settings. Values are kept as written and checked when the
@@ -240,6 +344,12 @@ pub struct Settings {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeSettings {
+    /// Additional environment variable names forwarded to WebSocket Sessions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_env: Vec<String>,
+    /// Idle minutes for auto-started owners; zero disables shutdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_shutdown_minutes: Option<u64>,
     /// Most Sessions loaded at once (default 16).
     #[serde(
         default,
@@ -263,7 +373,10 @@ fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_json::
 
 impl RuntimeSettings {
     fn is_empty(&self) -> bool {
-        self.max_sessions.is_none() && self.max_active_turns.is_none()
+        self.max_sessions.is_none()
+            && self.max_active_turns.is_none()
+            && self.idle_shutdown_minutes.is_none()
+            && self.forward_env.is_empty()
     }
     /// `runtime.maxSessions`, when set.
     pub fn max_sessions(&self) -> anyhow::Result<Option<usize>> {
@@ -349,6 +462,9 @@ impl Default for Settings {
             providers: Vec::new(),
             agents: Vec::new(),
             runtime: RuntimeSettings::default(),
+            tools: ToolsSettings::default(),
+            project_notices: Vec::new(),
+            explicit_keys: None,
         }
     }
 }
@@ -409,14 +525,41 @@ impl Settings {
 
     /// Load from a JSON file, or defaults if missing.
     pub fn load_file(path: &Path) -> anyhow::Result<Self> {
+        let none_set = || Self {
+            explicit_keys: Some(BTreeSet::new()),
+            ..Self::default()
+        };
         if !path.exists() {
-            return Ok(Self::default());
+            return Ok(none_set());
         }
         let raw = std::fs::read_to_string(path)?;
         if raw.trim().is_empty() {
-            return Ok(Self::default());
+            return Ok(none_set());
         }
-        Ok(serde_json::from_str(&raw)?)
+        let mut settings: Self = serde_json::from_str(&raw)?;
+        let value: serde_json::Value = serde_json::from_str(&raw)?;
+        settings.explicit_keys = Some(
+            value
+                .as_object()
+                .map(|object| object.keys().cloned().collect())
+                .unwrap_or_default(),
+        );
+        Ok(settings)
+    }
+
+    /// Whether this value, read as a project layer, sets `key` (its camelCase
+    /// JSON name). A key the file omits is filled in by serde with its
+    /// default and must not override the global value.
+    fn sets(&self, key: &str) -> bool {
+        if let Some(keys) = &self.explicit_keys {
+            return keys.contains(key);
+        }
+        let field = |settings: &Self| {
+            serde_json::to_value(settings)
+                .ok()
+                .and_then(|value| value.get(key).cloned())
+        };
+        field(self) != field(&Self::default())
     }
 
     /// Save to disk.
@@ -431,23 +574,48 @@ impl Settings {
 
     /// Deep-merge project settings over global (arrays replace).
     pub fn merge_project(&mut self, project: Settings) {
-        // Scalars / objects from project always override when present in file —
-        // we treat the deserialized project file as authoritative for set fields
-        // by replacing known top-level keys that differ from defaults only if
-        // the project file existed. Callers pass fully loaded project Settings.
+        // Only keys the project file names override global values (see
+        // `sets`); the security rules in `project_overlay` still apply.
         *self = project_overlay(self.clone(), project);
     }
 }
 
+/// Keys whose value `project_overlay` copies only when the project file names
+/// them (every one needs a `sets(..)` check there).
+const PROJECT_OVERRIDABLE_KEYS: [&str; 9] = [
+    "defaultThinkingLevel",
+    "theme",
+    "compaction",
+    "enableSkillCommands",
+    "quietStartup",
+    "hideThinkingBlock",
+    "doubleEscapeAction",
+    "uiMode",
+    "responseHeaderTimeoutMs",
+];
+
 fn project_overlay(mut base: Settings, project: Settings) -> Settings {
+    let set_keys: Vec<&str> = PROJECT_OVERRIDABLE_KEYS
+        .into_iter()
+        .filter(|key| project.sets(key))
+        .collect();
+    let sets = |key: &str| set_keys.contains(&key);
     // Prefer project values when the project settings file was loaded (non-default merge).
     if let (Some(provider), Some(model)) = (project.default_provider, project.default_model) {
         base.default_provider = Some(provider);
         base.default_model = Some(model);
     }
-    base.default_thinking_level = project.default_thinking_level;
-    base.theme = project.theme;
-    base.compaction = project.compaction;
+    // Keys a project file omits come back from serde as defaults; only the
+    // ones it names override the global value.
+    if sets("defaultThinkingLevel") {
+        base.default_thinking_level = project.default_thinking_level.clone();
+    }
+    if sets("theme") {
+        base.theme = project.theme.clone();
+    }
+    if sets("compaction") {
+        base.compaction = project.compaction.clone();
+    }
     if !project.enabled_models.is_empty() {
         base.enabled_models = project.enabled_models;
     }
@@ -468,12 +636,28 @@ fn project_overlay(mut base: Settings, project: Settings) -> Settings {
     if !project.themes.is_empty() {
         base.themes = project.themes;
     }
-    base.enable_skill_commands = project.enable_skill_commands;
-    base.quiet_startup = project.quiet_startup;
-    base.hide_thinking_block = project.hide_thinking_block;
-    base.double_escape_action = project.double_escape_action;
-    base.ui_mode = project.ui_mode;
-    base.sandbox = project.sandbox;
+    if sets("enableSkillCommands") {
+        base.enable_skill_commands = project.enable_skill_commands;
+    }
+    if sets("quietStartup") {
+        base.quiet_startup = project.quiet_startup;
+    }
+    if sets("hideThinkingBlock") {
+        base.hide_thinking_block = project.hide_thinking_block;
+    }
+    if sets("doubleEscapeAction") {
+        base.double_escape_action = project.double_escape_action.clone();
+    }
+    if sets("uiMode") {
+        base.ui_mode = project.ui_mode.clone();
+    }
+    if !project.tools.pass_env.is_empty() {
+        let notice = "Ignored `tools.passEnv` in the project settings file: it is a global-only \
+                      setting. Set it in the global settings file instead.";
+        tracing::warn!("{notice}");
+        base.project_notices.push(notice.to_owned());
+    }
+    base.sandbox.overlay_project(project.sandbox);
     if let Some(project_fetch) = project.web_fetch {
         let global = base.web_fetch.unwrap_or_default();
         base.web_fetch = Some(loop_agent::harness::WebFetchConfig {
@@ -565,7 +749,9 @@ fn project_overlay(mut base: Settings, project: Settings) -> Settings {
             .or_default()
             .overlay(&value);
     }
-    base.response_header_timeout_ms = project.response_header_timeout_ms;
+    if sets("responseHeaderTimeoutMs") {
+        base.response_header_timeout_ms = project.response_header_timeout_ms;
+    }
     base
 }
 
@@ -580,15 +766,13 @@ pub fn load_settings(
     if project_trusted {
         let project_settings = get_project_dir(cwd).join("settings.json");
         if project_settings.exists() {
-            let mut project = Settings::load_file(&project_settings)?;
-            let raw: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(&project_settings)?)?;
-            if raw.get("responseHeaderTimeoutMs").is_none() {
-                project.response_header_timeout_ms = settings.response_header_timeout_ms;
-            }
-            settings.merge_project(project);
+            settings.merge_project(Settings::load_file(&project_settings)?);
         }
     }
+    // The host's own choices for this workspace win over project files.
+    crate::config::workspace_settings::WorkspaceSettingsStore::load(agent_dir)?
+        .get(cwd)
+        .apply(&mut settings);
     Ok(settings)
 }
 
@@ -606,9 +790,132 @@ pub fn set_skill_disabled(list: &mut Vec<String>, name: &str, enabled: bool) {
     set_disabled_name(list, name, enabled);
 }
 
+impl Settings {
+    /// Public effective values for workspace/settings. Credentials and telemetry destinations are excluded.
+    pub fn public_view(&self) -> serde_json::Value {
+        serde_json::json!({ "defaultThinkingLevel": self.default_thinking_level, "sandbox": self.sandbox, "permissionMode": self.permission_mode, "toolPermissions": self.tool_permissions, "diffEditor": self.diff_editor, "responseHeaderTimeoutMs": self.response_header_timeout_ms })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sandbox_settings_old_files_still_parse() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"sandbox":{"mode":"local","isolation":"partial","runtime":"krun"}}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.sandbox.mode, "local");
+        assert_eq!(settings.sandbox.isolation.as_deref(), Some("partial"));
+        assert_eq!(settings.sandbox.runtime.as_deref(), Some("krun"));
+        assert!(!settings.sandbox.network());
+        assert!(settings.sandbox.allow_write.is_empty());
+    }
+
+    #[test]
+    fn sandbox_settings_missing_keys_are_inherited() {
+        let settings: Settings = serde_json::from_str(r#"{"sandbox":{"mode":"local"}}"#).unwrap();
+        assert_eq!(settings.sandbox.isolation, None);
+        assert_eq!(settings.sandbox.runtime, None);
+        assert_eq!(settings.sandbox.network, None);
+        let settings: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(settings.sandbox.mode, "off");
+        assert_eq!(settings.sandbox.isolation, None);
+    }
+
+    #[test]
+    fn sandbox_settings_round_trip_network_and_allow_write() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"sandbox":{"mode":"local","network":true,"allowWrite":["~/.cargo","/opt/cache"]}}"#,
+        )
+        .unwrap();
+        assert!(settings.sandbox.network());
+        assert_eq!(settings.sandbox.allow_write, ["~/.cargo", "/opt/cache"]);
+        let json = serde_json::to_value(&settings).unwrap();
+        assert_eq!(json["sandbox"]["network"], true);
+        assert_eq!(
+            json["sandbox"]["allowWrite"],
+            serde_json::json!(["~/.cargo", "/opt/cache"])
+        );
+        let again: Settings = serde_json::from_value(json).unwrap();
+        assert_eq!(again.sandbox.allow_write, settings.sandbox.allow_write);
+        assert_eq!(again.sandbox.network, Some(true));
+    }
+
+    #[test]
+    fn saving_default_sandbox_settings_writes_no_inherited_values() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        Settings::default().save_file(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["sandbox"], serde_json::json!({"mode": "off"}));
+    }
+
+    #[test]
+    fn project_may_tighten_home_reads_but_never_loosen_them() {
+        let mut global: Settings =
+            serde_json::from_str(r#"{"sandbox":{"denyHomeReads":true,"allowRead":["~/.npm"]}}"#)
+                .unwrap();
+        global.merge_project(
+            serde_json::from_str(r#"{"sandbox":{"denyHomeReads":false,"allowRead":["~/.ssh"]}}"#)
+                .unwrap(),
+        );
+        assert!(global.sandbox.deny_home_reads());
+        assert_eq!(global.sandbox.allow_read, ["~/.npm"]);
+        let mut global = Settings::default();
+        assert!(!global.sandbox.deny_home_reads());
+        global
+            .merge_project(serde_json::from_str(r#"{"sandbox":{"denyHomeReads":true}}"#).unwrap());
+        assert!(global.sandbox.deny_home_reads());
+    }
+
+    #[test]
+    fn project_cannot_disable_a_required_sandbox() {
+        for project in [
+            r#"{}"#,
+            r#"{"sandbox":{"mode":"off"}}"#,
+            r#"{"sandbox":{"mode":"unknown"}}"#,
+        ] {
+            let mut global: Settings =
+                serde_json::from_str(r#"{"sandbox":{"mode":"local"}}"#).unwrap();
+            global.merge_project(serde_json::from_str(project).unwrap());
+            assert_eq!(global.sandbox.mode, "local");
+        }
+        let mut global = Settings::default();
+        global.merge_project(serde_json::from_str(r#"{"sandbox":{"mode":"local"}}"#).unwrap());
+        assert_eq!(global.sandbox.mode, "local");
+    }
+
+    #[test]
+    fn project_sandbox_settings_overlay_field_by_field() {
+        let mut global: Settings = serde_json::from_str(
+            r#"{"sandbox":{"mode":"local","runtime":"krun","network":true,"allowWrite":["~/.cargo"]}}"#,
+        )
+        .unwrap();
+        let project: Settings = serde_json::from_str(
+            r#"{"sandbox":{"mode":"local","isolation":"partial","allowWrite":["/"]}}"#,
+        )
+        .unwrap();
+        global.merge_project(project);
+        assert_eq!(global.sandbox.isolation.as_deref(), Some("partial"));
+        assert_eq!(global.sandbox.runtime.as_deref(), Some("krun"));
+        assert!(global.sandbox.network());
+        assert_eq!(global.sandbox.allow_write, ["~/.cargo"]);
+
+        let project: Settings =
+            serde_json::from_str(r#"{"sandbox":{"mode":"local","network":false}}"#).unwrap();
+        global.merge_project(project);
+        assert!(!global.sandbox.network());
+
+        let mut global = Settings::default();
+        let project: Settings =
+            serde_json::from_str(r#"{"sandbox":{"mode":"local","network":true}}"#).unwrap();
+        global.merge_project(project);
+        assert!(!global.sandbox.network());
+    }
 
     fn runtime_limits(json: &str) -> anyhow::Result<(Option<usize>, Option<usize>)> {
         let settings: Settings = serde_json::from_str(json)?;
@@ -797,6 +1104,74 @@ mod tests {
     }
 
     #[test]
+    fn project_pass_env_is_ignored_with_a_notice_and_global_pass_env_stays() {
+        let mut global: Settings =
+            serde_json::from_str(r#"{"tools":{"passEnv":["GLOBAL_NAME"]}}"#).unwrap();
+        let project: Settings =
+            serde_json::from_str(r#"{"tools":{"passEnv":["OPENAI_API_KEY"]}}"#).unwrap();
+        global.merge_project(project);
+        assert_eq!(global.tools.pass_env, ["GLOBAL_NAME"]);
+        assert_eq!(global.project_notices.len(), 1);
+        assert!(global.project_notices[0].contains("tools.passEnv"));
+        // A project without the key adds no notice.
+        let mut global = Settings::default();
+        global.merge_project(serde_json::from_str("{}").unwrap());
+        assert!(global.project_notices.is_empty());
+        // The notices are never written to a settings file.
+        let json = serde_json::to_value(&global).unwrap();
+        assert!(json.get("projectNotices").is_none() && json.get("tools").is_none());
+    }
+
+    #[test]
+    fn project_overlay_names_in_pass_env_never_reach_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join(".loop")).unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"tools":{"passEnv":["KEEP_ME"]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join(".loop/settings.json"),
+            r#"{"tools":{"passEnv":["OPENAI_API_KEY"]}}"#,
+        )
+        .unwrap();
+        let settings = load_settings(dir.path(), project.path(), true).unwrap();
+        let policy = crate::config::tool_env::tool_env_policy(dir.path(), &settings);
+        assert!(policy.removes("OPENAI_API_KEY"));
+        assert!(!policy.removes("KEEP_ME"));
+    }
+
+    #[test]
+    fn models_json_api_key_envs_join_the_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":[
+                {"id":"a","apiKeyEnv":["CAMEL_KEY","OTHER_KEY"],"models":["m"]},
+                {"id":"b","api_key_env":["SNAKE_KEY"],"models":["m"]},
+                {"id":"c","models":["m"]}]}"#,
+        )
+        .unwrap();
+        let policy = crate::config::tool_env::tool_env_policy(dir.path(), &Settings::default());
+        for name in ["CAMEL_KEY", "OTHER_KEY", "SNAKE_KEY", "OPENAI_API_KEY"] {
+            assert!(policy.removes(name), "{name}");
+        }
+        assert!(!policy.removes("GITHUB_TOKEN"));
+        // `webSearch.apiKeyEnv` names are removed too.
+        let settings: Settings =
+            serde_json::from_str(r#"{"webSearch":{"apiKeyEnv":["MY_SEARCH_KEY"]}}"#).unwrap();
+        let policy = crate::config::tool_env::tool_env_policy(dir.path(), &settings);
+        assert!(policy.removes("MY_SEARCH_KEY") && policy.removes("TAVILY_API_KEY"));
+        // No file, or a broken one, adds nothing and does not fail.
+        std::fs::write(dir.path().join("models.json"), "{not json").unwrap();
+        assert!(
+            crate::config::tool_env::custom_key_envs(dir.path(), &Settings::default()).is_empty()
+        );
+    }
+
+    #[test]
     fn project_web_search_cannot_redirect_keys() {
         use loop_agent::harness::WebSearchConfig;
         let mut global = Settings {
@@ -892,6 +1267,111 @@ mod tests {
                 .map(String::as_str),
             Some("allow")
         );
+    }
+
+    /// Keys a project file may set freely: global value, project value, and
+    /// the key's default (the project value equals it in the last case).
+    fn plain_overlay_cases() -> Vec<(&'static str, serde_json::Value, serde_json::Value)> {
+        use serde_json::json;
+        vec![
+            ("defaultThinkingLevel", json!("high"), json!("low")),
+            ("theme", json!("light"), json!("solarized")),
+            (
+                "compaction",
+                json!({"enabled": false, "reserveTokens": 1000, "keepRecentTokens": 2000}),
+                json!({"enabled": true, "reserveTokens": 5000, "keepRecentTokens": 6000}),
+            ),
+            ("enableSkillCommands", json!(false), json!(true)),
+            ("quietStartup", json!(true), json!(false)),
+            ("hideThinkingBlock", json!(true), json!(false)),
+            ("doubleEscapeAction", json!("fork"), json!("none")),
+            ("uiMode", json!("fullscreen"), json!("normal")),
+            ("responseHeaderTimeoutMs", json!(30_000), json!(45_000)),
+        ]
+    }
+
+    fn overlay_from_files(global: &str, project: &str) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let global_path = dir.path().join("global.json");
+        let project_path = dir.path().join("project.json");
+        std::fs::write(&global_path, global).unwrap();
+        std::fs::write(&project_path, project).unwrap();
+        let mut settings = Settings::load_file(&global_path).unwrap();
+        settings.merge_project(Settings::load_file(&project_path).unwrap());
+        serde_json::to_value(&settings).unwrap()
+    }
+
+    #[test]
+    fn project_file_without_a_key_keeps_the_global_value() {
+        for (key, global_value, _) in plain_overlay_cases() {
+            let global = serde_json::json!({ key: global_value }).to_string();
+            let merged = overlay_from_files(&global, r#"{"mcpServers":{}}"#);
+            assert_eq!(merged[key], global_value, "{key} reset by a project file");
+        }
+        // An empty project file changes nothing either.
+        let all: serde_json::Map<_, _> = plain_overlay_cases()
+            .into_iter()
+            .map(|(key, value, _)| (key.to_owned(), value))
+            .collect();
+        let global = serde_json::Value::Object(all.clone()).to_string();
+        let merged = overlay_from_files(&global, "");
+        for (key, value) in all {
+            assert_eq!(merged[&key], value, "{key} reset by an empty project file");
+        }
+    }
+
+    #[test]
+    fn project_file_sets_only_the_keys_it_names() {
+        for (key, global_value, project_value) in plain_overlay_cases() {
+            let global = serde_json::json!({ key: global_value }).to_string();
+            let project = serde_json::json!({ key: project_value }).to_string();
+            let merged = overlay_from_files(&global, &project);
+            assert_eq!(merged[key], project_value, "{key} not taken from project");
+        }
+    }
+
+    #[test]
+    fn project_may_set_a_key_to_its_default_value() {
+        let merged = overlay_from_files(
+            r#"{"theme":"light","uiMode":"fullscreen","responseHeaderTimeoutMs":30000}"#,
+            r#"{"theme":"dark","uiMode":"normal","responseHeaderTimeoutMs":120000}"#,
+        );
+        assert_eq!(merged["theme"], "dark");
+        assert_eq!(merged["uiMode"], "normal");
+        assert_eq!(merged["responseHeaderTimeoutMs"], 120_000);
+    }
+
+    #[test]
+    fn load_settings_keeps_global_values_a_project_does_not_set() {
+        let agent_dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::write(
+            settings_path(agent_dir.path()),
+            r#"{"theme":"light","defaultThinkingLevel":"high","uiMode":"fullscreen","responseHeaderTimeoutMs":30000}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(get_project_dir(cwd.path())).unwrap();
+        std::fs::write(
+            get_project_dir(cwd.path()).join("settings.json"),
+            r#"{"mcpServers":{"fs":{"command":"npx"}}}"#,
+        )
+        .unwrap();
+        let loaded = load_settings(agent_dir.path(), cwd.path(), true).unwrap();
+        assert_eq!(loaded.theme, "light");
+        assert_eq!(loaded.default_thinking_level, "high");
+        assert_eq!(loaded.ui_mode, "fullscreen");
+        assert_eq!(loaded.response_header_timeout_ms, 30_000);
+        assert!(loaded.mcp_servers.contains_key("fs"));
+    }
+
+    #[test]
+    fn programmatic_project_settings_override_only_non_default_values() {
+        let mut global: Settings =
+            serde_json::from_str(r#"{"theme":"light","uiMode":"fullscreen"}"#).unwrap();
+        let project: Settings = serde_json::from_str(r#"{"theme":"solarized"}"#).unwrap();
+        global.merge_project(project);
+        assert_eq!(global.theme, "solarized");
+        assert_eq!(global.ui_mode, "fullscreen");
     }
 
     #[test]

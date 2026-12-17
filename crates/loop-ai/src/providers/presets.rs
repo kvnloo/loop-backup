@@ -141,6 +141,11 @@ fn openai_chat_model(id: &str) -> bool {
     CHAT_PREFIXES.iter().any(|p| id.starts_with(p)) && !NOT_CHAT.iter().any(|n| id.contains(n))
 }
 
+/// OpenRouter's `/models` lists `:batch` variants that only its Batch API serves; drop them.
+fn openrouter_chat_model(id: &str) -> bool {
+    !id.ends_with(":batch")
+}
+
 /// Reasoning and vision by model family; OpenAI's listing doesn't say.
 fn openai_model_traits(model: &mut Model) {
     let id = model.id.as_str();
@@ -202,7 +207,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
             max_tokens: 16_384,
             reasoning: false,
         },
-        model_filter: None,
+        model_filter: Some(openrouter_chat_model),
         model_traits: None,
         fallback_models: None,
         key_check_path: Some("/key"),
@@ -298,7 +303,7 @@ mod tests {
     fn gemini_speaks_its_own_api_with_a_key() {
         let preset = provider_preset("gemini").unwrap();
         assert_eq!(preset.api_key_envs, ["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
-        let models = preset.provider().get_models();
+        let models = preset.provider().models();
         assert!(models
             .iter()
             .all(|m| m.api == crate::types::API_GOOGLE_GENERATIVE_AI));
@@ -308,7 +313,7 @@ mod tests {
     fn anthropic_speaks_messages_natively() {
         let provider = provider_preset("anthropic").unwrap().provider();
         assert!(provider.is_dynamic());
-        let models = provider.get_models();
+        let models = provider.models();
         assert_eq!(models[0].id, "claude-opus-5-5");
         assert!(models
             .iter()
@@ -329,7 +334,7 @@ mod tests {
         assert!(headers.contains_key("HTTP-Referer"));
         assert!(provider.is_dynamic());
         assert!(
-            provider.get_models().is_empty(),
+            provider.models().is_empty(),
             "no fallback models for OpenRouter"
         );
     }
@@ -338,7 +343,7 @@ mod tests {
     fn soket_keeps_its_seed_until_listed() {
         let provider = provider_preset("soket").unwrap().provider();
         assert_eq!(provider.id, SOKET_PROVIDER_ID);
-        assert!(!provider.get_models().is_empty());
+        assert!(!provider.models().is_empty());
     }
 
     #[test]
@@ -380,6 +385,27 @@ mod tests {
             "gpt-3.5-turbo-instruct",
         ] {
             assert!(!openai_chat_model(drop), "{drop}");
+        }
+    }
+
+    #[test]
+    fn openrouter_filter_drops_batch_variants() {
+        let keep = provider_preset("openrouter")
+            .unwrap()
+            .model_filter
+            .expect("openrouter has a model filter");
+        for id in [
+            "deepseek/deepseek-v4.1-flash",
+            "z-ai/glm-5.2:free",
+            "anthropic/claude-sonnet-5.5",
+        ] {
+            assert!(keep(id), "{id}");
+        }
+        for id in [
+            "deepseek/deepseek-v4.1-flash:batch",
+            "anthropic/claude-sonnet-5.5:batch",
+        ] {
+            assert!(!keep(id), "{id}");
         }
     }
 }

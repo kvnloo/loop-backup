@@ -125,3 +125,46 @@ async fn jsonl_list_by_cwd() {
     let all = store.list(None).await.unwrap();
     assert_eq!(all.len(), 3);
 }
+
+#[tokio::test]
+async fn jsonl_concurrent_appends_preserve_all_entries_and_parent_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env(&dir);
+    let sessions_root = dir.path().join("sessions");
+    let store = create_jsonl_session_store(Arc::clone(&env) as Arc<_>, sessions_root);
+    let repo = create_session_repository(Arc::clone(&store), None);
+
+    let session = Arc::new(repo.create(None, Some("concurrent".into())).await.unwrap());
+    let total = 16usize;
+
+    let mut handles = Vec::with_capacity(total);
+    for i in 0..total {
+        let session = Arc::clone(&session);
+        handles.push(tokio::spawn(async move {
+            session
+                .append_message(AgentMessage::user_text(format!("msg-{i}")))
+                .await
+                .unwrap();
+        }));
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let id = session.metadata().id.clone();
+    let loaded = store.load(&id).await.unwrap();
+    let entries = loaded.read_entries(None).await.unwrap();
+    assert_eq!(entries.len(), total, "concurrent appends dropped entries");
+
+    let mut expected_parent: Option<&str> = None;
+    for entry in &entries {
+        assert_eq!(entry.parent_id(), expected_parent, "broken parent chain");
+        expected_parent = Some(entry.id());
+    }
+
+    let ctx = loop_agent::harness::Session::new(store, loaded)
+        .build_context()
+        .await
+        .unwrap();
+    assert_eq!(ctx.messages.len(), total);
+}

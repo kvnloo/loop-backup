@@ -7,9 +7,8 @@ use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
-};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use tokio_util::sync::CancellationToken;
 
 use loop_agent::harness::mcp::LoopToolProvider;
@@ -27,7 +26,11 @@ async fn bearer_auth(expected: Arc<Option<String>>, req: Request, next: Next) ->
             .and_then(|v| v.to_str().ok());
 
         match auth_header {
-            Some(value) if value == format!("Bearer {token}") => {}
+            Some(value)
+                if loop_wire::socket::constant_time_eq(
+                    value.as_bytes(),
+                    format!("Bearer {token}").as_bytes(),
+                ) => {}
             _ => {
                 return (
                     StatusCode::UNAUTHORIZED,
@@ -88,10 +91,12 @@ pub async fn run_mcp_server(
             let mut tools = harness.tools_snapshot();
             tools.retain(|tool| gate.available(&tool.name));
             // Calls from MCP clients pass the same checks as the agent's.
-            let provider = Arc::new(
-                LoopToolProvider::new(tools)
-                    .with_tool_hooks(Some(gate.before_hook()), Some(gate.after_hook())),
-            );
+            let provider = Arc::new(LoopToolProvider::new(tools).with_tool_hooks(
+                Some(gate.before_hook_from(Some(
+                    loop_app_core::permissions::decision::DecisionSource::McpServe,
+                ))),
+                Some(gate.after_hook()),
+            ));
             Ok(McpServer::new(provider))
         },
         LocalSessionManager::default().into(),
@@ -112,7 +117,7 @@ pub async fn run_mcp_server(
         && runtime.permission_mode() == loop_app_core::permissions::PermissionMode::FullAccess
     {
         eprintln!(
-            "warning: full access with no --token: any local process can run tools without approval"
+            "warning: full access with no --mcp-token: any local process can run tools without approval"
         );
     }
     if auth_enabled {

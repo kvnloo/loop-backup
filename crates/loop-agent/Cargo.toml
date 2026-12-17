@@ -7,6 +7,9 @@ rust-version.workspace = true
 description = "Stateful agent with tool execution and event streaming"
 readme = "README.md"
 
+[lints]
+workspace = true
+
 [features]
 default = ["sqlite", "proxy", "web"]
 sqlite = ["dep:rusqlite"]
@@ -19,8 +22,11 @@ orchestration = ["dep:loop-orchestration"]
 telemetry = ["dep:loop-telemetry"]
 
 [dependencies]
+tempfile = { workspace = true }
 loop-ai = { workspace = true }
 loop-protocol = { workspace = true }
+loop-workspace = { workspace = true }
+sha2 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -41,6 +47,14 @@ regex = { workspace = true }
 base64 = { workspace = true }
 mime_guess = { workspace = true }
 walkdir = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+quick-xml = { workspace = true }
+pulldown-cmark = { workspace = true }
+calamine = { workspace = true }
+rust_xlsxwriter = { workspace = true }
+pdf-extract = { workspace = true }
+encoding_rs = { workspace = true }
 rusqlite = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 eventsource-stream = { workspace = true, optional = true }
@@ -53,6 +67,10 @@ rmcp = { workspace = true, optional = true }
 [[test]]
 name = "telemetry"
 required-features = ["telemetry"]
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

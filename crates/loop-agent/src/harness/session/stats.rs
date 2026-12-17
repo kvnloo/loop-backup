@@ -225,8 +225,18 @@ pub fn compute_session_stats(input: SessionStatsInput<'_>) -> SessionStats {
 
     for entry in input.all_entries {
         match entry {
-            SessionTreeEntry::Compaction { .. } => {
+            SessionTreeEntry::Compaction { details, .. } => {
                 compactions += 1;
+                // The model call that wrote the summary.
+                if let Some(usage) =
+                    crate::harness::compaction::usage_from_details(details.as_ref())
+                {
+                    if calculate_context_tokens(&usage) > 0 || usage.cost.total > 0.0 {
+                        totals.add_usage(&usage);
+                        usage_turns += 1;
+                        add_breakdown(&mut breakdown, "Tools/summaries", &usage);
+                    }
+                }
             }
             SessionTreeEntry::BranchSummary { .. } => {
                 branch_summaries += 1;
@@ -487,7 +497,7 @@ fn detect_cache_miss(
         usage.cost.cache_read / usage.cache_read as f64
     } else {
         models
-            .and_then(|m| m.get_model(&message.provider, &message.model))
+            .and_then(|m| m.model(&message.provider, &message.model))
             .map(|m| m.cost.cache_read / 1_000_000.0)
             .unwrap_or(0.0)
     };

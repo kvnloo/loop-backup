@@ -1,5 +1,7 @@
 //! Loop CLI library (shared by the `loop` binary and tests).
 
+// Application crate: its public items are wiring for the `loop` binary, not a
+// library API.
 #![allow(missing_docs)]
 
 pub mod agent_question;
@@ -12,9 +14,12 @@ pub mod mcp_serve;
 pub mod print_mode;
 pub mod provider_setup;
 pub mod runtime_cmd;
+pub mod runtime_launch;
 pub mod runtime_signals;
 pub mod session_cmd;
 pub mod setup_prompt;
+pub mod surface_client;
+pub use surface_client::SurfaceClient;
 #[cfg(feature = "telemetry")]
 pub mod tracing_setup;
 pub mod tui;
@@ -99,7 +104,14 @@ impl std::ops::DerefMut for CliRuntime {
 pub async fn bootstrap_cli(opts: BootstrapOpts) -> anyhow::Result<CliRuntime> {
     let inner = bootstrap(opts).await?;
     let keybindings =
-        keybindings::Keybindings::load(&config::paths::keybindings_path(&inner.agent_dir))?;
+        match keybindings::Keybindings::load(&config::paths::keybindings_path(&inner.agent_dir)) {
+            Ok(keybindings) => keybindings,
+            Err(error) => {
+                // Release the Session and remove its sandbox before the exit.
+                let _ = inner.session_shutdown().run().await;
+                return Err(error);
+            }
+        };
     Ok(CliRuntime {
         inner,
         keybindings,

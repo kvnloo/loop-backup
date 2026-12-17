@@ -324,7 +324,7 @@ pub enum UserMessageContent {
 }
 
 mod user_content_serde {
-    use super::*;
+    use super::{Deserialize, Serialize, UserMessageContent};
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(
@@ -487,7 +487,7 @@ pub struct Context {
 }
 
 /// Pricing rates in $/million tokens.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCostRates {
     /// Input rate.
@@ -498,17 +498,6 @@ pub struct ModelCostRates {
     pub cache_read: f64,
     /// Cache-write rate.
     pub cache_write: f64,
-}
-
-impl Default for ModelCostRates {
-    fn default() -> Self {
-        Self {
-            input: 0.0,
-            output: 0.0,
-            cache_read: 0.0,
-            cache_write: 0.0,
-        }
-    }
 }
 
 /// Pricing tier selected when total input exceeds a threshold.
@@ -600,6 +589,10 @@ pub struct OpenAICompletionsCompat {
     /// Whether the provider supports the `store` field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_store: Option<bool>,
+    /// Whether the provider accepts a `metadata` object on requests
+    /// (currently a Soket extension; strict servers reject unknown fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_metadata: Option<bool>,
     /// Whether the provider supports the `developer` role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_developer_role: Option<bool>,
@@ -637,6 +630,8 @@ pub struct OpenAICompletionsCompat {
 pub struct ResolvedOpenAICompletionsCompat {
     /// Supports `store`.
     pub supports_store: bool,
+    /// Accepts a `metadata` object on requests.
+    pub supports_metadata: bool,
     /// Supports `developer` role.
     pub supports_developer_role: bool,
     /// Supports `reasoning_effort`.

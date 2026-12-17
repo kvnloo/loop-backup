@@ -12,13 +12,12 @@ for views, replay and audit. The first **Subagent** runs as a child Session.
 
 ## 1. Scope and current foundations
 
-S2 supports Linux and macOS. Windows reports that `loop runtime` and `loop session`
-are unsupported. Unix socket code is behind `cfg(unix)`.
+Loop supports Linux and macOS only. Windows is not supported, and the build fails
+there with a compile error.
 
-Not in S2:
-- the TUI as a Runtime client, `--connect`, and URL or QR remote control (S3);
-- ACP Sessions inside the Runtime (S3);
-- model control over the wire (S3);
+Not in S2 (the TUI as a Runtime client, `--connect` and model control over the wire were delivered in S3):
+- URL or QR remote control (Phase 2, as a relay through the Soket edge gateway; until then, an SSH tunnel to the loopback listener);
+- ACP Sessions inside the Runtime (ACP agents still run in-process);
 - one Policy gate across all execution paths (S4);
 - the Task Board, Mailboxes and coordination MCP (Phase 2);
 - cloud hosting and Postgres;
@@ -611,9 +610,8 @@ Include `kill -9` then restart; never infer crash safety from clean shutdown.
 Retain Lane B parity and the schema freshness test.
 
 The plan requires each implementation commit to pass formatting, workspace
-clippy excluding desktop (also with agent/app-core/CLI telemetry enabled),
-and workspace tests excluding desktop. App-core public API changes also
-require `cargo +nightly check -p loop-desktop`. S2.0 changes docs only.
+workspace clippy (also with agent/app-core/CLI telemetry enabled), and
+workspace tests. S2.0 changes docs only.
 The later live check uses GLM in Herdr: two Sessions, detach/reattach mid-turn,
 a parked approval and two parallel Subagents. These checks have not been
 run for this design document.

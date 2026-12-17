@@ -1,5 +1,9 @@
-//! The decision for one call: a pure function of the mode, the rules and a
-//! [`Call`] the gate resolved first.
+//! The decision for one call: a function of the mode, the rules and a
+//! [`Call`] the gate resolved first. Path patterns in the rules also look
+//! at the file system, to match the file a path names through symlinks
+//! ([`super::rules::rule_for`]). They look through the call's
+//! [`PathFacts`]: a Session's gate fills them from the Workspace env
+//! ([`super::paths::GatePaths`]).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -9,8 +13,11 @@ use loop_protocol::ToolKind;
 use serde_json::Value;
 
 use super::capability::{Capability, State};
-use super::rules::{rule_for, ToolPermission};
+use super::layers::LayerSource;
+use super::paths::{Got, Lookup, PathFacts};
+use super::rules::{rule_and_key, ToolPermission};
 use super::PermissionMode;
+use loop_store::DecidedBy;
 
 /// What the mode says about one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,8 +30,8 @@ pub enum Decision {
     Deny(String),
 }
 
-/// One tool call, with everything [`decide`] needs that would otherwise
-/// touch the filesystem already worked out ([`Call::resolve`]).
+/// One tool call, with the workspace check [`decide`] needs already worked
+/// out ([`Call::resolve`]). Path patterns resolve the path themselves.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
     /// The tool's name, e.g. `bash` or `mcp__github__create_issue`.
@@ -35,38 +42,88 @@ pub struct Call {
     pub args: Value,
     /// The directory `accept-edits` may edit.
     pub workspace: PathBuf,
+    /// The directory the tools open a relative path against; it can be
+    /// below `workspace` (the git root). [`Call::new`] sets the workspace.
+    pub cwd: PathBuf,
+    /// More directories relative `deny` and `ask` patterns match against,
+    /// such as a parent Session's git root and cwd for a subagent.
+    pub rule_bases: Vec<PathBuf>,
     /// The home directory, for `~/` in path patterns.
     pub home: Option<PathBuf>,
     /// Whether the call's `path` resolves inside `workspace`, following
     /// symlinks. Only `write` and `edit` calls are resolved.
     pub inside_workspace: bool,
+    /// Under a tool lock: the Session's folder and root as they resolved
+    /// when it opened ([`super::tool_lock::Confinement`]).
+    pub confinement: Option<std::sync::Arc<super::tool_lock::Confinement>>,
+    /// Where the path checks of this call get their facts: the Runtime
+    /// host for [`Call::new`] and [`Call::resolve`] (the sync API), the
+    /// Session's Workspace env in the gate ([`Call::resolve_with`]).
+    pub paths: PathFacts,
 }
 
 impl Call {
     /// A call with the tool's default kind, nothing resolved and no home.
     pub fn new(tool: &str, args: Value, workspace: impl Into<PathBuf>) -> Self {
+        let workspace = workspace.into();
         Self {
             tool: tool.to_owned(),
             kind: loop_agent::protocol_events::tool_kind(tool),
             args,
-            workspace: workspace.into(),
+            cwd: workspace.clone(),
+            rule_bases: Vec::new(),
+            workspace,
             home: None,
             inside_workspace: false,
+            confinement: None,
+            paths: PathFacts::runtime_host(),
         }
     }
 
     /// A call of `kind`, with the home directory and the workspace check
-    /// read from the filesystem.
+    /// read from the Runtime host's file system.
     pub fn resolve(tool: &str, kind: ToolKind, args: &Value, workspace: &Path) -> Self {
+        Self::resolve_in(tool, kind, args, workspace, workspace)
+    }
+
+    /// [`Call::resolve`] for a cwd below the workspace: a relative `path`
+    /// is where the tools open it, under `cwd`.
+    pub fn resolve_in(
+        tool: &str,
+        kind: ToolKind,
+        args: &Value,
+        workspace: &Path,
+        cwd: &Path,
+    ) -> Self {
+        Self::resolve_with(&PathFacts::runtime_host(), tool, kind, args, workspace, cwd)
+    }
+
+    /// [`Call::resolve_in`] with path facts from `paths`; the call keeps
+    /// them for its other path checks.
+    pub fn resolve_with(
+        paths: &PathFacts,
+        tool: &str,
+        kind: ToolKind,
+        args: &Value,
+        workspace: &Path,
+        cwd: &Path,
+    ) -> Self {
         let inside_workspace = is_file_write(tool)
             && args
                 .get("path")
                 .and_then(Value::as_str)
-                .is_some_and(|path| inside_workspace(path, workspace));
+                .is_some_and(|path| {
+                    inside_workspace_in(paths, &cwd.join(path).to_string_lossy(), workspace)
+                });
+        // A guest env's home is not the Runtime's: `~` stays unexpanded and
+        // `~` rules fail closed (`Lookup::home_known`).
+        let home = paths.lookup().home_known().then(dirs::home_dir).flatten();
         Self {
             kind,
-            home: dirs::home_dir(),
+            home,
             inside_workspace,
+            cwd: cwd.to_path_buf(),
+            paths: paths.clone(),
             ..Self::new(tool, args.clone(), workspace)
         }
     }
@@ -89,33 +146,101 @@ pub fn decide(
     rules: &BTreeMap<String, ToolPermission>,
     call: &Call,
 ) -> Decision {
-    let rule = rule_for(rules, call);
+    decide_why(mode, rules, call).decision
+}
+
+/// A [`Decision`] and the step that made it, for the decision record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verdict {
+    /// The decision.
+    pub decision: Decision,
+    /// The step of the check order that made it.
+    pub by: DecidedBy,
+    /// The `toolPermissions` key that decided, when a rule did.
+    pub rule: Option<String>,
+    /// The Policy layer that decided, when a layer did.
+    pub layer: Option<LayerSource>,
+}
+
+impl Verdict {
+    fn new(decision: Decision, by: DecidedBy) -> Self {
+        Self {
+            decision,
+            by,
+            rule: None,
+            layer: None,
+        }
+    }
+
+    fn rule(mut self, rule: Option<String>) -> Self {
+        self.rule = rule;
+        self
+    }
+}
+
+/// [`decide`], with the step that decided.
+pub fn decide_why(
+    mode: PermissionMode,
+    rules: &BTreeMap<String, ToolPermission>,
+    call: &Call,
+) -> Verdict {
+    let (rule, key) = rule_and_key(rules, call);
     let tool = call.tool.as_str();
     if rule.permission == ToolPermission::Deny {
-        return Decision::Deny(format!(
-            "Tool `{tool}` is denied by settings.toolPermissions"
-        ));
+        let unreadable = (tool == "bash" && rule.specific)
+            .then(|| call.args.get("command").and_then(Value::as_str))
+            .flatten()
+            .and_then(loop_agent::harness::tools::shell::unreadable_advice);
+        if let Some(advice) = unreadable {
+            let pattern = key.as_deref().unwrap_or("bash(…)");
+            return Verdict::new(
+                Decision::Deny(format!(
+                    "`bash` is refused: Loop cannot check this command against the deny rule \
+                     `{pattern}` in settings.toolPermissions, because {advice}."
+                )),
+                DecidedBy::Unreadable,
+            )
+            .rule(key);
+        }
+        return Verdict::new(
+            Decision::Deny(format!(
+                "Tool `{tool}` is denied by settings.toolPermissions"
+            )),
+            DecidedBy::Rule,
+        )
+        .rule(key);
     }
     // Ending plan mode always asks the user, and only plan mode has it.
     if tool == EXIT_PLAN_TOOL {
         return match mode {
-            PermissionMode::Plan => Decision::Ask,
-            _ => Decision::Deny("plan mode is off; carry on with the work".into()),
+            PermissionMode::Plan => Verdict::new(Decision::Ask, DecidedBy::Preset),
+            _ => Verdict::new(
+                Decision::Deny("plan mode is off; carry on with the work".into()),
+                DecidedBy::Off,
+            ),
         };
     }
     let capability = Capability::of(call);
     match mode.setting(&capability).state_for(call) {
-        State::Off => Decision::Deny(off_reason(mode, &capability, tool)),
+        State::Off => Verdict::new(
+            Decision::Deny(off_reason(mode, &capability, tool)),
+            DecidedBy::Off,
+        ),
         State::On
             if mode.pattern_ask_applies()
                 && rule.specific
                 && rule.permission == ToolPermission::Ask =>
         {
-            Decision::Ask
+            Verdict::new(Decision::Ask, DecidedBy::Rule).rule(key)
         }
-        State::On => Decision::Allow,
-        State::Ask if rule.permission == ToolPermission::Allow => Decision::Allow,
-        State::Ask => Decision::Ask,
+        State::On => Verdict::new(Decision::Allow, DecidedBy::Preset),
+        State::Ask if rule.permission == ToolPermission::Allow && key.is_some() => {
+            Verdict::new(Decision::Allow, DecidedBy::Rule).rule(key)
+        }
+        State::Ask if rule.permission == ToolPermission::Allow => {
+            Verdict::new(Decision::Allow, DecidedBy::Preset)
+        }
+        State::Ask => Verdict::new(Decision::Ask, DecidedBy::Preset),
     }
 }
 
@@ -154,39 +279,113 @@ fn off_reason(mode: PermissionMode, capability: &Capability, tool: &str) -> Stri
 }
 
 /// Whether `path` (relative to `workspace` when not absolute) resolves inside
-/// `workspace`, following symlinks of the parts that exist.
+/// `workspace`, following symlinks of the parts that exist, on the Runtime
+/// host.
 pub fn inside_workspace(path: &str, workspace: &Path) -> bool {
+    inside_workspace_in(&PathFacts::runtime_host(), path, workspace)
+}
+
+/// [`inside_workspace`] with facts from `paths`.
+pub(crate) fn inside_workspace_in(paths: &PathFacts, path: &str, workspace: &Path) -> bool {
     let joined = workspace.join(path);
-    let (Some(target), Some(root)) = (resolve(&joined), resolve(workspace)) else {
+    let (Some(target), Some(root)) = (
+        resolve(paths, &joined).path(),
+        resolve(paths, workspace).path(),
+    ) else {
         return false;
     };
     target.starts_with(root)
 }
 
+/// A path as [`resolve`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Resolved {
+    /// Resolved: the longest existing ancestor canonical, the rest as
+    /// written.
+    Path(PathBuf),
+    /// Cannot be resolved, and the kernel could not open it either: a link
+    /// loop, or `..` below a missing part.
+    Gone,
+    /// A fact was unknown (an env error, or a limit). Fails closed: a deny
+    /// or ask rule that needed this form counts as matching.
+    Unknown,
+}
+
+impl Resolved {
+    /// The path, when it resolved.
+    pub(crate) fn path(self) -> Option<PathBuf> {
+        match self {
+            Self::Path(path) => Some(path),
+            _ => None,
+        }
+    }
+}
+
 /// Canonicalise the longest existing ancestor of `path` and append the
-/// rest, rejecting `..` in the part that does not exist yet.
-fn resolve(path: &Path) -> Option<PathBuf> {
+/// rest, rejecting `..` in the part that does not exist yet. A dangling
+/// symlink is followed to its target, so a write through it lands where
+/// the result says. See [`Resolved`] for the other answers.
+pub(crate) fn resolve(paths: &PathFacts, path: &Path) -> Resolved {
+    resolve_at(paths.lookup(), path, 0)
+}
+
+/// Symlinks followed before giving up (the kernel's own limit is 40).
+const MAX_LINKS: usize = 40;
+
+fn resolve_at(lookup: &dyn Lookup, path: &Path, links: usize) -> Resolved {
+    if path.components().count() > super::paths::MAX_COMPONENTS {
+        lookup.note_limit();
+        return Resolved::Unknown;
+    }
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     loop {
-        if let Ok(canonical) = existing.canonicalize() {
-            let mut out = canonical;
-            for part in rest.iter().rev() {
-                out.push(part);
+        match lookup.canonical(&existing) {
+            Got::Yes(canonical) => {
+                let mut out = canonical;
+                for part in rest.iter().rev() {
+                    out.push(part);
+                }
+                return Resolved::Path(out);
             }
-            return Some(out);
+            Got::Unknown => return Resolved::Unknown,
+            Got::No => {}
         }
-        let name = existing.file_name()?.to_owned();
+        // A symlink whose target does not exist: resolve the target.
+        match lookup.read_link(&existing) {
+            Got::Yes(target) => {
+                if links >= MAX_LINKS {
+                    return Resolved::Gone;
+                }
+                let Some(parent) = existing.parent() else {
+                    return Resolved::Gone;
+                };
+                let mut next = parent.join(target);
+                for part in rest.iter().rev() {
+                    next.push(part);
+                }
+                return resolve_at(lookup, &next, links + 1);
+            }
+            Got::Unknown => return Resolved::Unknown,
+            Got::No => {}
+        }
+        let Some(name) = existing.file_name().map(|n| n.to_owned()) else {
+            return Resolved::Gone;
+        };
         if name == ".." {
-            return None;
+            return Resolved::Gone;
         }
         rest.push(name);
-        existing = existing.parent()?.to_path_buf();
+        let Some(parent) = existing.parent() else {
+            return Resolved::Gone;
+        };
+        existing = parent.to_path_buf();
     }
 }
 
 /// The directory `accept-edits` lets Loop edit: the git root containing
-/// `cwd`, or `cwd` itself.
+/// `cwd`, or `cwd` itself, on the Runtime host. A Session's gate finds it
+/// through its Workspace env ([`super::paths::GatePaths::workspace_root`]).
 pub fn workspace_root(cwd: &Path) -> PathBuf {
     cwd.ancestors()
         .find(|dir| dir.join(".git").exists())
@@ -220,6 +419,31 @@ mod tests {
             _ => matches!(got, Decision::Deny(_)),
         };
         assert!(ok, "{row}: want {want}, got {got:?}");
+    }
+
+    /// The workspace check and the protected names join a relative path
+    /// to the cwd, which can be below the git root.
+    #[cfg(unix)]
+    #[test]
+    fn accept_edits_with_the_cwd_below_the_git_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap().join("repo");
+        let svc = repo.join("svc");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&svc).unwrap();
+        let decision = |path: &str| {
+            let call = Call::resolve_in(
+                "write",
+                ToolKind::Edit,
+                &json!({ "path": path }),
+                &repo,
+                &svc,
+            );
+            decide(AcceptEdits, &defaults(), &call)
+        };
+        want("../.git/config", &decision("../.git/config"), "ask");
+        want("../x", &decision("../x"), "allow");
+        want("../../outside", &decision("../../outside"), "ask");
     }
 
     #[test]

@@ -20,6 +20,7 @@ use super::branch_cache::{
     read_cached_branch_rows, rebuild_cached_branch,
 };
 use super::materialize::{insert_empty_materialized, update_materialized_on_append};
+pub use crate::harness::session::lease::{DestinationCreation, SessionControlState};
 
 const MIGRATION_001: &str = include_str!("migrations/001_initial.sql");
 const MIGRATION_003: &str = include_str!("migrations/003_session_leases.sql");
@@ -42,6 +43,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "003_session_leases.sql",
         sql: MIGRATION_003,
+    },
+    Migration {
+        id: "004_session_control.sql",
+        sql: include_str!("migrations/004_session_control.sql"),
     },
 ];
 
@@ -108,7 +113,7 @@ impl WriteGate {
         let mut gates = GATES
             .get_or_init(Default::default)
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .expect("write gate registry lock poisoned: only retain, get and insert run under it, so a panic there is a bug");
         gates.retain(|_, gate| gate.strong_count() > 0);
         if let Some(gate) = gates.get(&key).and_then(std::sync::Weak::upgrade) {
             return gate;
@@ -252,8 +257,18 @@ fn migration_applied(conn: &Connection, id: &str) -> Result<bool, SessionError> 
 }
 
 fn apply_migrations(conn: &mut Connection) -> Result<(), SessionError> {
-    conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-        .map_err(|e| SessionError::Storage(e.to_string()))?;
+    // Switching a fresh file to WAL reports BUSY at once, without the busy
+    // timeout, while another process opens it too. Try again for a while.
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        match conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;") {
+            Ok(()) => break,
+            Err(e) if is_busy(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => return Err(SessionError::Storage(e.to_string())),
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS migrations (id TEXT PRIMARY KEY, applied_at INTEGER NOT NULL);",
     )
@@ -265,6 +280,10 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), SessionError> {
         conn.execute_batch("BEGIN IMMEDIATE")
             .map_err(|e| SessionError::Storage(e.to_string()))?;
         let result = (|| {
+            // Another process may have applied it since the check above.
+            if migration_applied(conn, migration.id)? {
+                return Ok(());
+            }
             conn.execute_batch(migration.sql)
                 .map_err(|e| SessionError::Storage(e.to_string()))?;
             conn.execute(
@@ -371,6 +390,13 @@ fn pending_to_entry(
             parent_id,
             timestamp,
             name,
+        },
+        PendingSessionWrite::Custom { custom_type, data } => SessionTreeEntry::Custom {
+            id,
+            parent_id,
+            timestamp,
+            custom_type,
+            data,
         },
     }
 }
@@ -901,6 +927,44 @@ impl SessionStore for SqliteSessionStore {
         .map_err(|e| SessionError::Storage(e.to_string()))?
     }
 
+    async fn create_surface_destination(
+        &self,
+        file: super::super::SessionFile,
+        cwd: String,
+        parent: Option<String>,
+        request_key: String,
+        fingerprint: String,
+        receipt: String,
+    ) -> Result<String, SessionError> {
+        let guard = self.resume_guard.as_ref().ok_or_else(|| {
+            SessionError::Invalid("Surface destinations require a standalone writer".into())
+        })?;
+        if guard.failed() {
+            return Err(guard.refusal());
+        }
+        let identity = self.identity.clone().ok_or_else(|| {
+            SessionError::Invalid("Surface destinations require a writer identity".into())
+        })?;
+        let mut created = self
+            .create_destination(
+                file,
+                cwd,
+                parent,
+                request_key,
+                fingerprint,
+                receipt,
+                identity,
+            )
+            .await?;
+        if guard.failed() {
+            created.rollback().await?;
+            return Err(guard.refusal());
+        }
+        guard.track(&created.id);
+        created.admitted();
+        Ok(created.id.clone())
+    }
+
     async fn fork(
         &self,
         source_id: &str,
@@ -936,7 +1000,11 @@ impl SessionStore for SqliteSessionStore {
             tx.execute("INSERT INTO session_sequences(session_id, next_seq) VALUES (?1, 1)", [&new_id])
                 .map_err(|e| SessionError::Storage(e.to_string()))?;
             insert_empty_materialized(&tx, &new_id)?;
+            // Copies get new ids: references to entries (a compaction's kept
+            // entry and shortened outputs, a leaf move) are mapped to them.
+            let mut remap = std::collections::HashMap::new();
             for entry in selected {
+            let old_id = entry.id().to_owned();
             let pending = match entry {
                 SessionTreeEntry::Message { message, .. } => {
                     PendingSessionWrite::Message { message }
@@ -957,20 +1025,27 @@ impl SessionStore for SqliteSessionStore {
                     ..
                 } => PendingSessionWrite::Compaction {
                     summary,
-                    first_kept_entry_id,
-                    details,
+                    first_kept_entry_id: first_kept_entry_id
+                        .and_then(|id| remap.get(&id).cloned()),
+                    details: crate::harness::compaction::remap_details(details, |old| {
+                        remap.get(old).cloned()
+                    }),
                 },
                 SessionTreeEntry::Label { label, .. } => PendingSessionWrite::Label { label },
                 SessionTreeEntry::SessionInfo { name, .. } => {
                     PendingSessionWrite::SessionInfo { name }
                 }
-                SessionTreeEntry::Leaf { target_id, .. } => PendingSessionWrite::Leaf { target_id },
+                SessionTreeEntry::Leaf { target_id, .. } => PendingSessionWrite::Leaf {
+                    // A target off the copied path keeps its id, as before.
+                    target_id: target_id.map(|id| remap.get(&id).cloned().unwrap_or(id)),
+                },
                 SessionTreeEntry::BranchSummary { summary, .. } => {
                     PendingSessionWrite::BranchSummary { summary }
                 }
                 SessionTreeEntry::Custom { .. } => continue,
             };
-                append_entry_tx(&tx, &new_id, pending)?;
+                let written = append_entry_tx(&tx, &new_id, pending)?;
+                remap.insert(old_id, written.id().to_owned());
             }
             if let Some(guard) = &guard { guard.claim_created(&tx, &new_id)?; }
             tx.commit().map_err(|e| SessionError::Storage(e.to_string()))?;
@@ -978,6 +1053,257 @@ impl SessionStore for SqliteSessionStore {
             Ok::<_, SessionError>(new_id)
         }).await.map_err(|e| SessionError::Storage(e.to_string()))??;
         self.load(&new_id).await
+    }
+}
+
+/// The control trait of the Runtime. Each method is the inherent method of
+/// the same name: same SQL, same transactions, same errors.
+#[async_trait]
+impl crate::harness::session::lease::SessionControl for SqliteSessionStore {
+    async fn create_child(
+        &self,
+        cwd: Option<String>,
+        name: Option<String>,
+        parent: &str,
+    ) -> Result<Arc<dyn SessionReader>, SessionError> {
+        SqliteSessionStore::create_child(self, cwd, name, parent).await
+    }
+    async fn control_state(&self, id: &str) -> Result<SessionControlState, SessionError> {
+        SqliteSessionStore::control_state(self, id).await
+    }
+    async fn control_mutation(
+        &self,
+        id: &str,
+        identity: super::leases::LeaseIdentity,
+        branch: bool,
+        write: PendingSessionWrite,
+        marker: String,
+    ) -> Result<SessionControlState, SessionError> {
+        SqliteSessionStore::control_mutation(self, id, identity, branch, write, marker).await
+    }
+    async fn acknowledge_control(&self, id: &str, marker: &str) -> Result<(), SessionError> {
+        SqliteSessionStore::acknowledge_control(self, id, marker).await
+    }
+    async fn destination_receipt(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<(String, String)>, SessionError> {
+        SqliteSessionStore::destination_receipt(self, key, fingerprint).await
+    }
+    async fn create_destination(
+        &self,
+        file: super::super::SessionFile,
+        cwd: String,
+        parent: Option<String>,
+        request_key: String,
+        fingerprint: String,
+        result: String,
+        identity: super::leases::LeaseIdentity,
+    ) -> Result<DestinationCreation, SessionError> {
+        SqliteSessionStore::create_destination(
+            self,
+            file,
+            cwd,
+            parent,
+            request_key,
+            fingerprint,
+            result,
+            identity,
+        )
+        .await
+    }
+}
+
+impl SqliteSessionStore {
+    /// Read revisions without acquiring a writer lease.
+    pub async fn control_state(&self, id: &str) -> Result<SessionControlState, SessionError> {
+        let path = self.path.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            open(&path)?
+                .query_row(
+                    "SELECT branch_revision, pending FROM session_control WHERE session_id=?1",
+                    [&id],
+                    |row| {
+                        Ok(SessionControlState {
+                            branch_revision: row.get(0)?,
+                            pending: row.get(1)?,
+                        })
+                    },
+                )
+                .optional()
+                .map(|state| state.unwrap_or_default())
+                .map_err(|e| SessionError::Storage(e.to_string()))
+        })
+        .await
+        .map_err(|e| SessionError::Storage(e.to_string()))?
+    }
+
+    /// Commit a tree/metadata write and its recovery marker in one transaction.
+    /// The caller has checked the Session revision under its own lock.
+    pub async fn control_mutation(
+        &self,
+        id: &str,
+        identity: super::leases::LeaseIdentity,
+        branch: bool,
+        write: PendingSessionWrite,
+        marker: String,
+    ) -> Result<SessionControlState, SessionError> {
+        let path = self.path.clone();
+        let id = id.to_owned();
+        let gate = self.gate.clone();
+        let permit = gate.enter().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = open(&path)?;
+            let tx =
+                begin_immediate(&conn, &gate).map_err(|e| SessionError::Storage(e.to_string()))?;
+            super::leases::check_write(&tx, &id, Some(&identity))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO session_control(session_id) VALUES (?1)",
+                [&id],
+            )
+            .map_err(|e| SessionError::Storage(e.to_string()))?;
+            let (branch_revision, pending): (u64, Option<String>) = tx
+                .query_row(
+                    "SELECT branch_revision, pending FROM session_control WHERE session_id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(|e| SessionError::Storage(e.to_string()))?;
+            if pending.is_some() {
+                return Err(SessionError::Invalid(
+                    "Session has an unannounced mutation; reopen it".into(),
+                ));
+            }
+            if let PendingSessionWrite::Leaf {
+                target_id: Some(target),
+            } = &write
+            {
+                if !load_all(&tx, &id)?.iter().any(|entry| {
+                    entry.id() == target && !matches!(entry, SessionTreeEntry::Leaf { .. })
+                }) {
+                    return Err(SessionError::Invalid("unknown branch target".into()));
+                }
+            }
+            let marker_value: serde_json::Value = serde_json::from_str(&marker)
+                .map_err(|error| SessionError::Invalid(error.to_string()))?;
+            if let Some(summary) = marker_value["summary"].as_str() {
+                append_entry_tx(
+                    &tx,
+                    &id,
+                    PendingSessionWrite::BranchSummary {
+                        summary: summary.into(),
+                    },
+                )?;
+            }
+            append_entry_tx(&tx, &id, write)?;
+            let branch_revision = branch_revision + u64::from(branch);
+            tx.execute(
+                "UPDATE session_control SET branch_revision=?2, pending=?3 WHERE session_id=?1",
+                params![id, branch_revision, marker],
+            )
+            .map_err(|e| SessionError::Storage(e.to_string()))?;
+            tx.commit()
+                .map_err(|e| SessionError::Storage(e.to_string()))?;
+            Ok(SessionControlState {
+                branch_revision,
+                pending: Some(marker),
+            })
+        })
+        .await
+        .map_err(|e| SessionError::Storage(e.to_string()))?
+    }
+
+    /// Clear only the marker that was durably announced in the Event Log.
+    pub async fn acknowledge_control(&self, id: &str, marker: &str) -> Result<(), SessionError> {
+        let path = self.path.clone();
+        let id = id.to_owned();
+        let marker = marker.to_owned();
+        tokio::task::spawn_blocking(move || {
+            open(&path)?
+                .execute(
+                    "UPDATE session_control SET pending=NULL WHERE session_id=?1 AND pending=?2",
+                    params![id, marker],
+                )
+                .map(|_| ())
+                .map_err(|e| SessionError::Storage(e.to_string()))
+        })
+        .await
+        .map_err(|e| SessionError::Storage(e.to_string()))?
+    }
+
+    /// Read a destination retry receipt without changing ownership or capacity.
+    pub async fn destination_receipt(
+        &self,
+        key: &str,
+        fingerprint: &str,
+    ) -> Result<Option<(String, String)>, SessionError> {
+        let path = self.path.clone();
+        let key = key.to_owned();
+        let fingerprint = fingerprint.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let previous: Option<(String,String,String)> = open(&path)?.query_row(
+                "SELECT fingerprint,session_id,result FROM session_destinations WHERE request_key=?1", [&key],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional().map_err(|error| SessionError::Storage(error.to_string()))?;
+            previous.map(|(old,id,result)| {
+                if old != fingerprint { Err(SessionError::Invalid("request id already used with different parameters".into())) }
+                else { Ok((id,result)) }
+            }).transpose()
+        }).await.map_err(|error| SessionError::Storage(error.to_string()))?
+    }
+
+    /// Atomically create a validated branch and its retry receipt, with its own lease.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_destination(
+        &self,
+        file: super::super::SessionFile,
+        cwd: String,
+        parent: Option<String>,
+        request_key: String,
+        fingerprint: String,
+        result: String,
+        identity: super::leases::LeaseIdentity,
+    ) -> Result<DestinationCreation, SessionError> {
+        let store = self.clone();
+        let path = self.path.clone();
+        let gate = self.gate.clone();
+        let permit = gate.enter().await;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let conn = open(&path)?;
+            let tx = begin_immediate(&conn, &gate).map_err(|e| SessionError::Storage(e.to_string()))?;
+            let previous: Option<(String,String,String)> = tx.query_row(
+                "SELECT fingerprint,session_id,result FROM session_destinations WHERE request_key=?1", [&request_key],
+                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            ).optional().map_err(|e| SessionError::Storage(e.to_string()))?;
+            if let Some((old,id,result)) = previous {
+                if old != fingerprint { return Err(SessionError::Invalid("request id already used with different parameters".into())); }
+                return Ok(DestinationCreation::new(id, result, Arc::new(store), identity, false));
+            }
+            let id = create_session_id();
+            tx.execute("INSERT INTO sessions(id,cwd,name,parent_session_id,active_leaf_id,created_at) VALUES (?1,?2,?3,?4,NULL,?5)",
+                params![id,cwd,file.name,parent,now_ms()]).map_err(|e| SessionError::Storage(e.to_string()))?;
+            tx.execute("INSERT INTO session_sequences(session_id,next_seq) VALUES (?1,1)",[&id]).map_err(|e| SessionError::Storage(e.to_string()))?;
+            insert_empty_materialized(&tx, &id)?;
+            let mut remap = std::collections::HashMap::new();
+            for entry in file.entries {
+                let old_id = entry.id().to_owned();
+                let Some(pending) = crate::harness::session::lease::destination_write(entry, &remap) else {
+                    continue;
+                };
+                let written = append_entry_tx(&tx, &id, pending)?;
+                remap.insert(old_id, written.id().to_owned());
+            }
+            tx.execute("INSERT INTO session_leases(session_id,owner,pid,generation,heartbeat_ms) VALUES (?1,?2,?3,?4,?5)",
+                params![id,identity.owner,identity.pid,identity.generation,self::now_ms()]).map_err(|e| SessionError::Storage(e.to_string()))?;
+            tx.execute("INSERT INTO session_destinations(request_key,fingerprint,session_id,result) VALUES (?1,?2,?3,?4)",
+                params![request_key,fingerprint,id,result]).map_err(|e| SessionError::Storage(e.to_string()))?;
+            tx.commit().map_err(|e| SessionError::Storage(e.to_string()))?;
+            Ok(DestinationCreation::new(id, result, Arc::new(store), identity, true))
+        }).await.map_err(|e| SessionError::Storage(e.to_string()))?
     }
 }
 

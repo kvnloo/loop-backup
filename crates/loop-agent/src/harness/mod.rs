@@ -28,7 +28,10 @@ pub use compaction::{
     default_compaction_settings, find_cut_point, prepare_compaction, should_compact,
     CompactionSettings,
 };
-pub use env::HostExecutionEnv;
+pub use env::{
+    removed_tool_env_names, HostExecutionEnv, SessionExecutionEnv, ToolEnvPolicy,
+    RUNTIME_TOKEN_ENVS,
+};
 pub use hooks::{
     HarnessHookEvent, HookOutcome, HookRegistry, ToolCallInfo, ToolDecision, ToolSource,
 };
@@ -36,7 +39,7 @@ pub use sandbox::{
     check_krun_deps, check_local_sandbox_deps, KrunIsolation, KrunSandbox, KrunSandboxFactory,
     LocalSandboxRuntime, PodmanClient, PodmanExecOpts, PodmanRunOpts, Sandbox, SandboxConfig,
     SandboxError, SandboxFactory, SandboxInfo, SandboxMode, SandboxRegistry, SandboxStatus,
-    KRUN_DEFAULT_IMAGE, KRUN_DEFAULT_RUNTIME, LOCAL_DEFAULT_RUNTIME,
+    TaggedSandbox, KRUN_DEFAULT_IMAGE, KRUN_DEFAULT_RUNTIME, LOCAL_DEFAULT_RUNTIME,
 };
 pub use session::{
     compute_session_stats, create_in_memory_session_store, create_jsonl_session_store,
@@ -53,7 +56,8 @@ pub use tools::web::{
 pub use tools::{
     create_bash_tool, create_bash_tool_with, create_edit_tool, create_exit_plan_tool,
     create_glob_tool, create_grep_tool, create_ls_tool, create_read_tool, create_todo_tool,
-    create_write_tool, search_tools_with_filter, todos_from_details, BashLimits, SearchFilter,
+    create_write_tool, run_document_reader_child, search_tools_with_filter, set_document_reader,
+    todos_from_details, BashLimits, DocumentReader, SearchFilter, DOCUMENT_READER_ARG,
     EXIT_PLAN_TOOL,
 };
 pub use types::{

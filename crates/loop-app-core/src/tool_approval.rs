@@ -116,7 +116,10 @@ pub enum ApprovalDecision {
     /// Accept this and all further calls in the same group for this session.
     AcceptSession,
     /// Reject; optional reason guides the model.
-    Reject { reason: Option<String> },
+    Reject {
+        /// Text passed back to the model to explain the rejection.
+        reason: Option<String>,
+    },
 }
 
 /// Kind of approval prompt.
@@ -179,6 +182,33 @@ impl ApprovalKind {
             Self::Plan => "plan",
         }
     }
+}
+
+/// How the prompt step before a call went, for the decision record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Review {
+    /// Not asked now: a file tool, whose review comes after the write.
+    Later,
+    /// Not asked: a Session grant ("accept all") covers it.
+    Granted,
+    /// The user was asked, through the Escalation `escalation` when the
+    /// approver is a Runtime host. `grant` is the group the user accepted
+    /// for the rest of the Session; the gate grants it once the decision
+    /// is recorded.
+    Asked {
+        escalation: Option<String>,
+        grant: Option<&'static str>,
+    },
+}
+
+/// The user's answer to a file review after the write, for its decision
+/// record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileAnswer {
+    /// Kept (`true`) or reverted.
+    pub(crate) accepted: bool,
+    /// The Escalation that asked, when the approver is a Runtime host.
+    pub(crate) escalation: Option<String>,
 }
 
 /// The user's answer to a plan (`exit_plan`).
@@ -346,16 +376,25 @@ impl ToolApprovalBridge {
     }
 
     /// The prompt step of [`crate::tool_gate::ToolGate`] before a call
-    /// (bash, web).
+    /// (bash, web), and how it went, for the decision record.
     pub(crate) async fn review_before_tool(
         &self,
         ctx: BeforeToolCallContext,
         cancel: Option<CancellationToken>,
         ignore_grants: bool,
-    ) -> Option<BeforeToolCallResult> {
+    ) -> (Option<BeforeToolCallResult>, Review) {
         let name = ctx.tool_call.name.as_str();
+        // Not asked now: a Session grant covers it, or it is a file tool,
+        // whose review comes after the write.
+        let not_asked = |name: &str| {
+            if interactive_tools().contains(&name) && !matches!(name, "write" | "edit") {
+                Review::Granted
+            } else {
+                Review::Later
+            }
+        };
         if !self.asks(name, ignore_grants) {
-            return None;
+            return (None, not_asked(name));
         }
         // Build the (kind, summary, detail, reject subject) tuple for the
         // prompt; only tools with an interactive workflow get here
@@ -417,40 +456,60 @@ impl ToolApprovalBridge {
                     format!("search for '{query}'"),
                 )
             }
-            _ => return None,
+            _ => return (None, Review::Later),
         };
 
         let _lock = self.gate.lock().await;
         // Re-check after waiting for the gate (Accept-all may have landed).
         if !self.asks(name, ignore_grants) {
-            return None;
+            return (None, Review::Granted);
         }
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Some(BeforeToolCallResult {
+            let blocked = BeforeToolCallResult {
                 block: true,
                 reason: Some("Approval cancelled".into()),
-            });
+            };
+            return (
+                Some(blocked),
+                Review::Asked {
+                    escalation: None,
+                    grant: None,
+                },
+            );
         }
 
-        let decision = self
+        let (decision, escalation) = self
             .ask_user(kind, name, summary, detail, cancel.as_ref())
             .await;
+        let asked = Review::Asked {
+            escalation,
+            grant: None,
+        };
 
         match decision {
-            ApprovalDecision::Accept => None,
-            ApprovalDecision::AcceptSession => {
-                self.grant_and_persist(kind.group()).await;
-                None
-            }
+            ApprovalDecision::Accept => (None, asked),
+            // The grant is made after the decision is recorded
+            // ([`Review::Asked::grant`]).
+            ApprovalDecision::AcceptSession => (
+                None,
+                Review::Asked {
+                    escalation: match asked {
+                        Review::Asked { escalation, .. } => escalation,
+                        _ => None,
+                    },
+                    grant: Some(kind.group()),
+                },
+            ),
             ApprovalDecision::Reject { reason } => {
                 let msg = match reason.filter(|r| !r.trim().is_empty()) {
                     Some(r) => format!("User rejected {subject}. Reason: {r}"),
                     None => format!("User rejected {subject}."),
                 };
-                Some(BeforeToolCallResult {
+                let blocked = BeforeToolCallResult {
                     block: true,
                     reason: Some(msg),
-                })
+                };
+                (Some(blocked), asked)
             }
         }
     }
@@ -462,10 +521,10 @@ impl ToolApprovalBridge {
         plan: &str,
         then: &str,
         cancel: Option<CancellationToken>,
-    ) -> PlanReview {
+    ) -> (PlanReview, Option<String>) {
         let _lock = self.gate.lock().await;
         let summary = format!("approve to continue in {then} mode");
-        let decision = self
+        let (decision, escalation) = self
             .ask_user(
                 ApprovalKind::Plan,
                 loop_agent::harness::EXIT_PLAN_TOOL,
@@ -474,7 +533,7 @@ impl ToolApprovalBridge {
                 cancel.as_ref(),
             )
             .await;
-        match decision {
+        let review = match decision {
             ApprovalDecision::Accept => PlanReview::Approved {
                 accept_edits: false,
             },
@@ -482,7 +541,8 @@ impl ToolApprovalBridge {
             ApprovalDecision::Reject { reason } => {
                 PlanReview::KeepPlanning(reason.filter(|r| !r.trim().is_empty()))
             }
-        }
+        };
+        (review, escalation)
     }
 
     /// The review step of [`crate::tool_gate::ToolGate`] after a file edit.
@@ -491,13 +551,13 @@ impl ToolApprovalBridge {
         ctx: AfterToolCallContext,
         cancel: Option<CancellationToken>,
         ignore_grants: bool,
-    ) -> Option<AfterToolCallResult> {
+    ) -> (Option<AfterToolCallResult>, Option<FileAnswer>) {
         if ctx.is_error {
-            return None;
+            return (None, None);
         }
         let name = ctx.tool_call.name.as_str();
         if name != "write" && name != "edit" {
-            return None;
+            return (None, None);
         }
         if !self.asks(name, ignore_grants) {
             // Still clean up review snapshots when not asking.
@@ -507,44 +567,44 @@ impl ToolApprovalBridge {
                 .get("previousPath")
                 .and_then(|v| v.as_str())
             {
-                cleanup_snapshot(Some(Path::new(prev)));
+                self.cleanup_snapshot(Some(Path::new(prev))).await;
             }
-            return None;
+            return (None, None);
         }
 
-        let path = ctx
+        let Some(path) = ctx
             .result
             .details
             .get("path")
             .and_then(|v| v.as_str())
-            .map(PathBuf::from)?;
+            .map(PathBuf::from)
+        else {
+            return (None, None);
+        };
         let previous_path = ctx
             .result
             .details
             .get("previousPath")
             .and_then(|v| v.as_str())
             .map(PathBuf::from);
-        let created = ctx
-            .result
-            .details
-            .get("created")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+        let review = FileReview::from_details(&ctx.result.details);
 
         let _lock = self.gate.lock().await;
         if !self.asks(name, ignore_grants) {
-            cleanup_snapshot(previous_path.as_deref());
-            return None;
+            self.cleanup_snapshot(previous_path.as_deref()).await;
+            return (None, None);
         }
         if cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             let _ = self
-                .revert_change(&path, previous_path.as_deref(), created)
+                .revert_change(&path, previous_path.as_deref(), &review)
                 .await;
-            return Some(reject_file_patch(
-                "File edit review cancelled",
-                &path,
-                previous_path.as_deref(),
-            ));
+            self.cleanup_snapshot(previous_path.as_deref()).await;
+            let patch = reject_file_patch("File edit review cancelled", &path);
+            let answer = FileAnswer {
+                accepted: false,
+                escalation: None,
+            };
+            return (Some(patch), Some(answer));
         }
 
         if self.open_external_diff.load(Ordering::SeqCst) {
@@ -561,45 +621,47 @@ impl ToolApprovalBridge {
             }
         }
 
-        let display = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| path.display().to_string());
-
-        let decision = self
+        let target = review.target_path.as_deref().filter(|_| review.via_link);
+        let (summary, detail) = file_edit_prompt(&path, target);
+        let (decision, escalation) = self
             .ask_user(
                 ApprovalKind::FileEdit,
                 name,
-                display,
-                path.display().to_string(),
+                summary,
+                detail,
                 cancel.as_ref(),
             )
             .await;
 
+        let answer = |accepted| {
+            Some(FileAnswer {
+                accepted,
+                escalation: escalation.clone(),
+            })
+        };
         match decision {
             ApprovalDecision::Accept => {
-                cleanup_snapshot(previous_path.as_deref());
-                None
+                self.cleanup_snapshot(previous_path.as_deref()).await;
+                (None, answer(true))
             }
             ApprovalDecision::AcceptSession => {
-                cleanup_snapshot(previous_path.as_deref());
+                self.cleanup_snapshot(previous_path.as_deref()).await;
                 self.grant_and_persist(ApprovalKind::FileEdit.group()).await;
-                None
+                (None, answer(true))
             }
             ApprovalDecision::Reject { reason } => {
                 if let Err(e) = self
-                    .revert_change(&path, previous_path.as_deref(), created)
+                    .revert_change(&path, previous_path.as_deref(), &review)
                     .await
                 {
                     tracing::warn!("revert after reject failed: {e}");
                 }
-                cleanup_snapshot(previous_path.as_deref());
+                self.cleanup_snapshot(previous_path.as_deref()).await;
                 let msg = match reason.filter(|r| !r.trim().is_empty()) {
                     Some(r) => format!("User rejected the edit to {}. Reason: {r}", path.display()),
                     None => format!("User rejected the edit to {}.", path.display()),
                 };
-                Some(reject_file_patch(&msg, &path, None))
+                (Some(reject_file_patch(&msg, &path)), answer(false))
             }
         }
     }
@@ -611,7 +673,8 @@ impl ToolApprovalBridge {
         summary: String,
         detail: String,
         cancel: Option<&CancellationToken>,
-    ) -> ApprovalDecision {
+    ) -> (ApprovalDecision, Option<String>) {
+        let mut escalation = None;
         let response_rx = match &self.prompts {
             PromptSink::Prompts(tx) => {
                 let (response_tx, response_rx) = oneshot::channel();
@@ -625,14 +688,16 @@ impl ToolApprovalBridge {
                     })
                     .is_err()
                 {
-                    return ApprovalDecision::Reject {
+                    let refused = ApprovalDecision::Reject {
                         reason: Some("approval UI unavailable".into()),
                     };
+                    return (refused, None);
                 }
                 response_rx
             }
             PromptSink::Host(host) => {
                 let request = native_permission_request(kind, tool_name, summary, detail);
+                escalation = Some(request.id().to_string());
                 let host = Arc::clone(host);
                 let (response_tx, response_rx) = oneshot::channel();
                 tokio::spawn(async move {
@@ -642,7 +707,7 @@ impl ToolApprovalBridge {
             }
         };
 
-        tokio::select! {
+        let decision = tokio::select! {
             biased;
             _ = async {
                 if let Some(c) = cancel {
@@ -654,10 +719,11 @@ impl ToolApprovalBridge {
             res = response_rx => res.unwrap_or(ApprovalDecision::Reject {
                 reason: Some("approval UI closed".into()),
             }),
-        }
+        };
+        (decision, escalation)
     }
 
-    async fn grant_and_persist(&self, group: &str) {
+    pub(crate) async fn grant_and_persist(&self, group: &str) {
         self.grant_session(group);
         let label = format!("{AUTO_APPROVE_LABEL_PREFIX}{group}");
         let persist = self.persist.lock().clone();
@@ -666,24 +732,63 @@ impl ToolApprovalBridge {
         }
     }
 
-    async fn revert_change(
+    /// Undo a reviewed write. A created file is removed only at the path
+    /// recorded at write time, only while it is still a regular file with
+    /// the identity the write gave it; nothing is resolved now, so a link
+    /// retargeted during review cannot redirect the removal. An existing
+    /// file is restored from its snapshot at the path the write resolved to.
+    pub(crate) async fn revert_change(
         &self,
         path: &Path,
         previous_path: Option<&Path>,
-        created: bool,
+        review: &FileReview,
     ) -> Result<(), String> {
-        if created {
-            let _ = self.env.remove(path).await;
-            return Ok(());
+        if review.created {
+            let (Some(created), Some(identity)) = (&review.created_path, &review.created_identity)
+            else {
+                return Err(format!(
+                    "no identity recorded for {}; left in place",
+                    path.display()
+                ));
+            };
+            return match self.env.file_identity(created).await {
+                Ok(Some(now)) if now.matches(identity) => {
+                    self.env.remove(created).await.map_err(|e| e.to_string())
+                }
+                _ => Err(format!(
+                    "{} changed during review; left in place",
+                    created.display()
+                )),
+            };
         }
         let Some(prev) = previous_path else {
             return Err("missing previous snapshot".into());
         };
-        let bytes = tokio::fs::read(prev).await.map_err(|e| e.to_string())?;
+        // The snapshot was written through the env (`create_temp_dir`), so
+        // it is read back through it.
+        let bytes = self
+            .env
+            .read_binary_file(prev)
+            .await
+            .map_err(|e| e.to_string())?;
+        let target = review.target_path.as_deref().unwrap_or(path);
         self.env
-            .write_file(path, &bytes)
+            .write_file(target, &bytes)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Remove a review snapshot. It was written through the env, so it is
+    /// removed through it, and only while it is a regular file (`remove`
+    /// would also take a folder tree); a failure leaves it (a temporary
+    /// file).
+    async fn cleanup_snapshot(&self, path: Option<&Path>) {
+        let Some(path) = path else {
+            return;
+        };
+        if let Ok(Some(_)) = self.env.file_identity(path).await {
+            let _ = self.env.remove(path).await;
+        }
     }
 
     async fn resolve_editor(&self) -> Option<String> {
@@ -727,12 +832,126 @@ pub fn permissions_from_settings(
     out
 }
 
-fn reject_file_patch(
-    message: &str,
-    path: &Path,
-    previous_path: Option<&Path>,
-) -> AfterToolCallResult {
-    cleanup_snapshot(previous_path);
+/// The title and detail of a file-edit prompt for `path`. A write through
+/// a symlink names its real `target` first, because the TUI shows only the
+/// title, on one line: `writes to "/real/key" via link "notes"`. The
+/// detail gives the target and the link on two lines. Names a model or a
+/// repository chose are quoted with control and bidi characters escaped, so a
+/// newline, an escape sequence or a fake ` → ` in a name cannot hide the
+/// target; a long name is shortened in the middle in the title.
+pub(crate) fn file_edit_prompt(path: &Path, target: Option<&Path>) -> (String, String) {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let full = path.display().to_string();
+    match target {
+        Some(target) => {
+            let target = target.display().to_string();
+            (
+                format!(
+                    "writes to {} via link {}",
+                    quoted(&shorten(&target, 80)),
+                    quoted(&shorten(&name, 40))
+                ),
+                format!(
+                    "writes to {}\nthrough link {}",
+                    quoted(&target),
+                    quoted(&full)
+                ),
+            )
+        }
+        None => (escaped(&name), escaped(&full)),
+    }
+}
+
+/// `s` as is, or [`quoted`] when it has a character a terminal would not
+/// show as itself.
+fn escaped(s: &str) -> String {
+    if s.chars().any(hidden) {
+        quoted(s)
+    } else {
+        s.to_owned()
+    }
+}
+
+/// `s` in double quotes, with Rust's escapes (`\n`, `\u{1b}`) and every
+/// other [`hidden`] character as `\u{…}`.
+fn quoted(s: &str) -> String {
+    let mut out = String::from('"');
+    for c in s.chars() {
+        if hidden(c) && !c.is_control() {
+            out.push_str(&format!("\\u{{{:x}}}", c as u32));
+        } else {
+            out.extend(c.escape_debug());
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Control characters, and the format characters that reorder or hide
+/// text: bidi controls, zero-width characters, line and paragraph
+/// separators, the byte order mark.
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{061c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// `s` cut to about `max` characters, keeping its start and its end.
+fn shorten(s: &str, max: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max {
+        return s.to_owned();
+    }
+    let keep = max.saturating_sub(1) / 2;
+    let head: String = chars[..keep].iter().collect();
+    let tail: String = chars[chars.len() - keep..].iter().collect();
+    format!("{head}…{tail}")
+}
+
+/// What a write or edit result recorded for its review.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FileReview {
+    created: bool,
+    target_path: Option<PathBuf>,
+    /// Whether a symlink took the write somewhere its path does not show.
+    via_link: bool,
+    created_path: Option<PathBuf>,
+    created_identity: Option<loop_agent::harness::types::FileIdentity>,
+}
+
+impl FileReview {
+    pub(crate) fn from_details(details: &serde_json::Value) -> Self {
+        let path = |key: &str| details.get(key).and_then(|v| v.as_str()).map(PathBuf::from);
+        Self {
+            created: details
+                .get("created")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            target_path: path("targetPath"),
+            via_link: details
+                .get("viaLink")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            created_path: path("createdPath"),
+            created_identity: details
+                .get("createdIdentity")
+                .and_then(|v| serde_json::from_value(v.clone()).ok()),
+        }
+    }
+}
+
+fn reject_file_patch(message: &str, path: &Path) -> AfterToolCallResult {
     AfterToolCallResult {
         content: Some(vec![ToolResultContent::Text(TextContent {
             text: message.to_string(),
@@ -745,12 +964,6 @@ fn reject_file_patch(
         is_error: Some(true),
         usage: None,
         terminate: None,
-    }
-}
-
-fn cleanup_snapshot(path: Option<&Path>) {
-    if let Some(p) = path {
-        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -801,7 +1014,106 @@ pub fn open_diff(editor: &str, left: &Path, right: &Path) -> Result<(), String> 
 
 #[cfg(test)]
 mod tests {
+
+    mod file_edit_prompt {
+        use super::super::file_edit_prompt;
+        use std::path::Path;
+
+        fn linked(name: &str) -> (String, String) {
+            let path = Path::new("/ws").join(name);
+            file_edit_prompt(&path, Some(Path::new("/outside/key")))
+        }
+
+        #[test]
+        fn the_target_comes_first_and_names_are_quoted() {
+            let (summary, detail) = linked("notes");
+            assert_eq!(summary, "writes to \"/outside/key\" via link \"notes\"");
+            assert_eq!(
+                detail,
+                "writes to \"/outside/key\"\nthrough link \"/ws/notes\""
+            );
+        }
+
+        #[test]
+        fn a_long_link_name_is_shortened_in_the_middle() {
+            let name = format!("{}END", "a".repeat(200));
+            let (summary, detail) = linked(&name);
+            assert!(
+                summary.starts_with("writes to \"/outside/key\""),
+                "{summary}"
+            );
+            assert!(summary.chars().count() < 100, "{summary}");
+            assert!(
+                summary.contains('…') && summary.contains("END\""),
+                "{summary}"
+            );
+            assert!(detail.contains(&name), "the detail keeps the full path");
+        }
+
+        #[test]
+        fn a_name_cannot_fake_the_target() {
+            // A file name cannot hold `/`; the directories of the path can.
+            let (summary, detail) = linked("notes → /tmp/notes.txt");
+            assert!(
+                summary.starts_with("writes to \"/outside/key\""),
+                "{summary}"
+            );
+            assert!(
+                detail.starts_with("writes to \"/outside/key\"\n"),
+                "{detail}"
+            );
+            assert!(
+                detail.ends_with("through link \"/ws/notes → /tmp/notes.txt\""),
+                "{detail}"
+            );
+            let (summary, _) = linked("notes → x");
+            assert!(summary.ends_with("via link \"notes → x\""), "{summary}");
+        }
+
+        #[test]
+        fn bidi_and_zero_width_characters_are_escaped() {
+            for name in ["a\u{202e}txt.exe", "pla\u{200b}in.txt", "a\u{2028}b"] {
+                let path = Path::new("/ws").join(name);
+                let (plain, detail) = file_edit_prompt(&path, None);
+                assert!(plain.starts_with('"') && plain.is_ascii(), "{plain}");
+                assert!(detail.is_ascii(), "{detail}");
+                let (summary, detail) = linked(name);
+                assert!(
+                    summary.is_ascii() && detail.is_ascii(),
+                    "{summary} {detail}"
+                );
+            }
+        }
+
+        #[test]
+        fn control_characters_are_escaped() {
+            let (summary, detail) = linked("notes\n\u{1b}[2Kok");
+            assert!(
+                !summary.contains('\n') && !summary.contains('\u{1b}'),
+                "{summary}"
+            );
+            assert!(
+                summary.contains("\\n") && summary.contains("\\u{1b}"),
+                "{summary}"
+            );
+            assert_eq!(detail.matches('\n').count(), 1, "{detail}");
+            let (plain, plain_detail) = file_edit_prompt(Path::new("/ws/a\nb.txt"), None);
+            assert_eq!(plain, "\"a\\nb.txt\"");
+            assert!(!plain_detail.contains('\n'), "{plain_detail}");
+            let (plain, plain_detail) = file_edit_prompt(Path::new("/ws/plain.txt"), None);
+            assert_eq!(
+                (plain.as_str(), plain_detail.as_str()),
+                ("plain.txt", "/ws/plain.txt")
+            );
+        }
+    }
     use super::*;
+
+    #[test]
+    fn grant_labels_live_in_the_namespace_copies_drop() {
+        assert!(AUTO_APPROVE_LABEL_PREFIX
+            .starts_with(loop_agent::harness::session::TOOL_APPROVAL_LABEL_NAMESPACE));
+    }
 
     #[test]
     fn policy_and_permissions() {
@@ -822,6 +1134,146 @@ mod tests {
         let chosen =
             permissions_from_settings(&BTreeMap::from([("web_fetch".into(), "ask".into())]));
         assert_eq!(chosen.get("web_fetch"), Some(&ToolPermission::Ask));
+    }
+
+    /// Run the write tool in `ws`, then undo it as a rejected review does.
+    #[cfg(unix)]
+    mod revert {
+        use super::*;
+        use loop_agent::harness::tools::create_write_tool;
+        use loop_agent::harness::HostExecutionEnv;
+        use std::os::unix::fs::symlink;
+
+        fn bridge(ws: &Path) -> (ToolApprovalBridge, Arc<dyn ExecutionEnv>) {
+            let env: Arc<dyn ExecutionEnv> = Arc::new(HostExecutionEnv::new(ws.to_path_buf()));
+            let (bridge, _rx) = ToolApprovalBridge::new(Arc::clone(&env), None, HashSet::new());
+            // Never open a GUI diff editor from a test.
+            bridge.set_open_external_diff(false);
+            (bridge, env)
+        }
+
+        async fn write(env: &Arc<dyn ExecutionEnv>, path: &str) -> serde_json::Value {
+            let tool = create_write_tool(Arc::clone(env));
+            let args = json!({"path": path, "content": "agent text"});
+            (tool.execute)("w".into(), args, None, None)
+                .await
+                .expect("write")
+                .details
+        }
+
+        async fn reject(bridge: &ToolApprovalBridge, details: &serde_json::Value) {
+            let path = PathBuf::from(details["path"].as_str().unwrap());
+            let prev = details["previousPath"].as_str().map(PathBuf::from);
+            let _ = bridge
+                .revert_change(&path, prev.as_deref(), &FileReview::from_details(details))
+                .await;
+        }
+
+        #[tokio::test]
+        async fn binary_file_is_restored_not_deleted() {
+            let ws = tempfile::tempdir().unwrap();
+            let file = ws.path().join("data.bin");
+            let bytes = vec![0xff, 0xfe, 0x00, 0x80, 0x81];
+            std::fs::write(&file, &bytes).unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "data.bin").await;
+            assert_eq!(details["created"], false);
+            reject(&bridge, &details).await;
+            assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        }
+
+        #[tokio::test]
+        async fn rejected_document_overwrite_restores_the_original_bytes() {
+            loop_agent::harness::set_document_reader(
+                loop_agent::harness::DocumentReader::InProcess,
+            );
+            let ws = tempfile::tempdir().unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let tool = create_write_tool(Arc::clone(&env));
+            let args = json!({"path": "report.docx", "content": "# Original\n\n- kept"});
+            (tool.execute)("w1".into(), args, None, None).await.unwrap();
+            let file = ws.path().join("report.docx");
+            let original = std::fs::read(&file).unwrap();
+            let args = json!({"path": "report.docx", "content": "# Rewritten"});
+            let details = (tool.execute)("w2".into(), args, None, None)
+                .await
+                .unwrap()
+                .details;
+            assert_eq!(details["created"], false);
+            assert!(details["diff"].as_str().unwrap().contains("rebuilt"));
+            assert_ne!(std::fs::read(&file).unwrap(), original);
+            reject(&bridge, &details).await;
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+        }
+
+        #[tokio::test]
+        async fn link_to_existing_outside_file_is_restored() {
+            let ws = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("data.bin");
+            std::fs::write(&target, [0xffu8, 0x00, 0x01]).unwrap();
+            symlink(&target, ws.path().join("link")).unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "link").await;
+            reject(&bridge, &details).await;
+            assert_eq!(std::fs::read(&target).unwrap(), [0xffu8, 0x00, 0x01]);
+            assert!(ws.path().join("link").is_symlink());
+        }
+
+        #[tokio::test]
+        async fn link_retargeted_during_review_keeps_the_new_target() {
+            let ws = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let link = ws.path().join("link");
+            symlink(outside.path().join("new.txt"), &link).unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "link").await;
+            assert_eq!(details["created"], true);
+            // During review the link is pointed at a precious file.
+            let precious = outside.path().join("precious.txt");
+            std::fs::write(&precious, "keep me").unwrap();
+            std::fs::remove_file(&link).unwrap();
+            symlink(&precious, &link).unwrap();
+            reject(&bridge, &details).await;
+            assert_eq!(std::fs::read_to_string(&precious).unwrap(), "keep me");
+        }
+
+        #[tokio::test]
+        async fn dangling_link_create_removes_the_created_file_only() {
+            let ws = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let target = outside.path().join("new.txt");
+            let link = ws.path().join("link");
+            symlink(&target, &link).unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "link").await;
+            assert!(target.exists());
+            reject(&bridge, &details).await;
+            assert!(!target.exists());
+            assert!(link.is_symlink());
+        }
+
+        #[tokio::test]
+        async fn created_file_replaced_by_a_directory_is_kept() {
+            let ws = tempfile::tempdir().unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "new.txt").await;
+            let file = ws.path().join("new.txt");
+            std::fs::remove_file(&file).unwrap();
+            std::fs::create_dir(&file).unwrap();
+            std::fs::write(file.join("inner"), "keep").unwrap();
+            reject(&bridge, &details).await;
+            assert!(file.join("inner").exists());
+        }
+
+        #[tokio::test]
+        async fn plain_create_is_removed() {
+            let ws = tempfile::tempdir().unwrap();
+            let (bridge, env) = bridge(ws.path());
+            let details = write(&env, "new.txt").await;
+            reject(&bridge, &details).await;
+            assert!(!ws.path().join("new.txt").exists());
+        }
     }
 
     #[test]
