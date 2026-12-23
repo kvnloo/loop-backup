@@ -45,15 +45,23 @@ pub struct CustomProviderModel {
     /// omitted uses the base-URL detection, which is off except for Soket.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_metadata: Option<bool>,
+    /// Assistant-message field that carries the model's earlier reasoning back
+    /// to the server (for example `reasoning_content`); omitted sends none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay_field: Option<String>,
 }
 
 impl CustomProviderModel {
     pub(crate) fn spec(&self) -> CustomModelSpec {
         let mut spec = CustomModelSpec::new(&self.id).with_reasoning(self.reasoning);
-        if self.thinking_format.is_some() || self.supports_metadata.is_some() {
+        if self.thinking_format.is_some()
+            || self.supports_metadata.is_some()
+            || self.reasoning_replay_field.is_some()
+        {
             spec = spec.with_compat(loop_ai::OpenAICompletionsCompat {
                 thinking_format: self.thinking_format,
                 supports_metadata: self.supports_metadata,
+                reasoning_replay_field: self.reasoning_replay_field.clone(),
                 ..Default::default()
             });
         }

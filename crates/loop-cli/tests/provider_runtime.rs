@@ -87,12 +87,14 @@ async fn connect_reject_restart_and_disconnect() {
                         reasoning: false,
                         thinking_format: None,
                         supports_metadata: None,
+                        reasoning_replay_field: None,
                     },
                     loop_app_core::config::providers::CustomProviderModel {
                         id: "m-two".into(),
                         reasoning: true,
                         thinking_format: Some(loop_ai::ThinkingFormat::Zai),
                         supports_metadata: None,
+                        reasoning_replay_field: None,
                     },
                 ]),
             })
@@ -314,6 +316,7 @@ async fn corrected_reconnect_restores_thinking(runtime: &mut CliRuntime) {
                 reasoning: true,
                 thinking_format: Some(format),
                 supports_metadata: None,
+                reasoning_replay_field: None,
             },
         ]),
     };
@@ -387,6 +390,7 @@ async fn removed_pin_clears_selection(runtime: &mut CliRuntime) {
                 reasoning: true,
                 thinking_format: Some(loop_ai::ThinkingFormat::Zai),
                 supports_metadata: None,
+                reasoning_replay_field: None,
             },
         ]),
     };

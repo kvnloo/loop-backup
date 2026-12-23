@@ -623,6 +623,11 @@ pub struct OpenAICompletionsCompat {
     /// Session affinity header format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_affinity_format: Option<SessionAffinityFormat>,
+    /// Assistant-message field (for example `reasoning_content`) that carries
+    /// the model's earlier reasoning back to the server on later requests.
+    /// Unset sends no reasoning back: strict servers reject unknown fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_replay_field: Option<String>,
 }
 
 /// Resolved compat with concrete defaults applied.
@@ -652,6 +657,8 @@ pub struct ResolvedOpenAICompletionsCompat {
     pub thinking_format: ThinkingFormat,
     /// Session affinity format.
     pub session_affinity_format: Option<SessionAffinityFormat>,
+    /// Assistant-message field that replays earlier reasoning, if any.
+    pub reasoning_replay_field: Option<String>,
 }
 
 /// Model definition (plain data — no attached behavior).

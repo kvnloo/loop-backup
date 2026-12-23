@@ -371,6 +371,7 @@ impl ProviderSetup {
                                 reasoning: true,
                                 thinking_format: Some(format),
                                 supports_metadata: None,
+                                reasoning_replay_field: None,
                             })
                             .collect(),
                     );

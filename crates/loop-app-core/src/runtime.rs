@@ -1336,10 +1336,23 @@ fn parse_model_spec(m: &serde_json::Value, id: &str) -> CustomModelSpec {
         .get("supportsMetadata")
         .or_else(|| m.get("supports_metadata"))
         .and_then(|value| value.as_bool());
-    if thinking_format.is_some() || supports_metadata.is_some() {
+    // `"reasoningReplayField": "reasoning_content"` sends the model's earlier
+    // reasoning back in that assistant-message field; `true` means
+    // `reasoning_content`, the field most Chat Completions servers read.
+    let reasoning_replay_field = m
+        .get("reasoningReplayField")
+        .or_else(|| m.get("reasoning_replay_field"))
+        .and_then(|value| match value {
+            serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            serde_json::Value::Bool(true) => Some("reasoning_content".to_string()),
+            _ => None,
+        });
+    if thinking_format.is_some() || supports_metadata.is_some() || reasoning_replay_field.is_some()
+    {
         spec = spec.with_compat(loop_ai::OpenAICompletionsCompat {
             thinking_format,
             supports_metadata,
+            reasoning_replay_field,
             ..Default::default()
         });
     }
@@ -1864,6 +1877,47 @@ mod models_json_metadata_tests {
         assert!(
             !loop_ai::resolve_compat("https://api.soket.ai/v1", spec.compat.as_ref())
                 .supports_metadata
+        );
+    }
+}
+
+#[cfg(test)]
+mod models_json_reasoning_replay_tests {
+    use super::parse_model_spec;
+
+    fn replay(value: serde_json::Value) -> Option<String> {
+        let spec = parse_model_spec(&value, "m");
+        loop_ai::resolve_compat("https://gateway.example.com/v1", spec.compat.as_ref())
+            .reasoning_replay_field
+    }
+
+    #[test]
+    fn models_json_reads_reasoning_replay_field() {
+        assert_eq!(
+            replay(serde_json::json!({"id": "m", "reasoningReplayField": "reasoning"})),
+            Some("reasoning".to_string())
+        );
+        assert_eq!(
+            replay(serde_json::json!({"id": "m", "reasoning_replay_field": "reasoning_content"})),
+            Some("reasoning_content".to_string())
+        );
+        // `true` is shorthand for the common field name.
+        assert_eq!(
+            replay(serde_json::json!({"id": "m", "reasoningReplayField": true})),
+            Some("reasoning_content".to_string())
+        );
+    }
+
+    #[test]
+    fn reasoning_replay_is_off_unless_configured() {
+        assert_eq!(replay(serde_json::json!({"id": "m"})), None);
+        assert_eq!(
+            replay(serde_json::json!({"id": "m", "reasoningReplayField": false})),
+            None
+        );
+        assert_eq!(
+            replay(serde_json::json!({"id": "m", "reasoningReplayField": "  "})),
+            None
         );
     }
 }

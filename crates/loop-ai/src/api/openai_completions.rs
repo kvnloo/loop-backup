@@ -1017,6 +1017,7 @@ fn convert_message(
         }
         Message::Assistant(a) => {
             let mut text_parts = String::new();
+            let mut replayed_reasoning = String::new();
             let mut tool_calls = Vec::new();
             for block in &a.content {
                 match block {
@@ -1026,7 +1027,16 @@ fn convert_message(
                             text_parts
                                 .push_str(&format!("<thinking>\n{}\n</thinking>\n", t.thinking));
                         }
-                        // else: omit thinking on replay unless same-model signatures retained upstream
+                        // Otherwise thinking is omitted on replay, unless the
+                        // provider is configured with `reasoningReplayField`:
+                        // then it goes back in that field (below), as models
+                        // such as DeepSeek, GLM and Inkling expect.
+                        if compat.reasoning_replay_field.is_some()
+                            && !t.thinking.is_empty()
+                            && t.redacted != Some(true)
+                        {
+                            replayed_reasoning.push_str(&t.thinking);
+                        }
                     }
                     AssistantContent::ToolCall(tc) => {
                         tool_calls.push(json!({
@@ -1046,6 +1056,11 @@ fn convert_message(
             });
             if !tool_calls.is_empty() {
                 out["tool_calls"] = Value::Array(tool_calls);
+            }
+            if let Some(field) = compat.reasoning_replay_field.as_deref() {
+                if !replayed_reasoning.is_empty() {
+                    out[field] = json!(replayed_reasoning);
+                }
             }
             Ok(Some(out))
         }
@@ -1191,5 +1206,129 @@ mod poison_tests {
         assert!(reasoning_rejected(&model));
         clear_reasoning_rejection(&model);
         assert!(!reasoning_rejected(&model));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_replay_tests {
+    use super::*;
+    use crate::api::detect_compat::resolve_compat;
+    use crate::providers::soket_seed_models;
+    use crate::types::OpenAICompletionsCompat;
+
+    fn assistant(thinking: &[&str]) -> Message {
+        let model = soket_seed_models()[0].clone();
+        let mut msg = AssistantMessage::pending(&model);
+        for t in thinking {
+            msg.content
+                .push(AssistantContent::Thinking(ThinkingContent {
+                    thinking: (*t).to_string(),
+                    thinking_signature: None,
+                    redacted: None,
+                }));
+        }
+        msg.content.push(AssistantContent::ToolCall(ToolCall {
+            id: "call_1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "ls"}),
+            thought_signature: None,
+        }));
+        Message::Assistant(msg)
+    }
+
+    fn compat(field: Option<&str>) -> ResolvedOpenAICompletionsCompat {
+        let o = OpenAICompletionsCompat {
+            reasoning_replay_field: field.map(str::to_string),
+            ..Default::default()
+        };
+        resolve_compat("https://gateway.example.com/v1", Some(&o))
+    }
+
+    #[test]
+    fn reasoning_is_not_replayed_by_default() {
+        let out = convert_message(&assistant(&["step one"]), &compat(None))
+            .unwrap()
+            .unwrap();
+        assert!(out.get("reasoning_content").is_none());
+        assert!(out.get("reasoning").is_none());
+        assert_eq!(out["tool_calls"][0]["id"], "call_1");
+    }
+
+    #[test]
+    fn reasoning_is_replayed_in_the_configured_field() {
+        let out = convert_message(
+            &assistant(&["step one"]),
+            &compat(Some("reasoning_content")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out["reasoning_content"], "step one");
+        // The reasoning is not mixed into the visible content.
+        assert!(out["content"].is_null());
+        assert_eq!(out["tool_calls"][0]["function"]["name"], "bash");
+
+        let out = convert_message(&assistant(&["step one"]), &compat(Some("reasoning")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["reasoning"], "step one");
+        assert!(out.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn several_thinking_blocks_are_joined_in_order() {
+        let out = convert_message(
+            &assistant(&["first. ", "second."]),
+            &compat(Some("reasoning_content")),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(out["reasoning_content"], "first. second.");
+    }
+
+    #[test]
+    fn empty_reasoning_adds_no_field() {
+        let out = convert_message(&assistant(&[""]), &compat(Some("reasoning_content")))
+            .unwrap()
+            .unwrap();
+        assert!(out.get("reasoning_content").is_none());
+        let out = convert_message(&assistant(&[]), &compat(Some("reasoning_content")))
+            .unwrap()
+            .unwrap();
+        assert!(out.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn redacted_reasoning_is_never_replayed() {
+        let model = soket_seed_models()[0].clone();
+        let mut msg = AssistantMessage::pending(&model);
+        msg.content
+            .push(AssistantContent::Thinking(ThinkingContent {
+                thinking: "hidden".into(),
+                thinking_signature: None,
+                redacted: Some(true),
+            }));
+        let out = convert_message(&Message::Assistant(msg), &compat(Some("reasoning_content")))
+            .unwrap()
+            .unwrap();
+        assert!(out.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn blank_field_name_turns_replay_off() {
+        let out = convert_message(&assistant(&["step one"]), &compat(Some("  ")))
+            .unwrap()
+            .unwrap();
+        assert!(out.get("reasoning_content").is_none());
+        assert!(out.get("  ").is_none());
+    }
+
+    #[test]
+    fn thinking_as_text_still_wins_over_the_field_for_visible_content() {
+        let mut c = compat(Some("reasoning_content"));
+        c.requires_thinking_as_text = true;
+        let out = convert_message(&assistant(&["step one"]), &c)
+            .unwrap()
+            .unwrap();
+        assert!(out["content"].as_str().unwrap().contains("<thinking>"));
     }
 }

@@ -45,6 +45,7 @@ pub fn detect_compat(base_url: &str) -> OpenAICompletionsCompat {
             requires_thinking_as_text: Some(false),
             thinking_format: Some(ThinkingFormat::Openai),
             session_affinity_format: None,
+            reasoning_replay_field: None,
         };
     }
 
@@ -62,6 +63,7 @@ pub fn detect_compat(base_url: &str) -> OpenAICompletionsCompat {
             requires_thinking_as_text: Some(false),
             thinking_format: Some(ThinkingFormat::Openai),
             session_affinity_format: None,
+            reasoning_replay_field: None,
         };
     }
 
@@ -94,6 +96,7 @@ pub fn detect_compat(base_url: &str) -> OpenAICompletionsCompat {
         requires_thinking_as_text: Some(false),
         thinking_format: Some(thinking_format),
         session_affinity_format: None,
+        reasoning_replay_field: None,
     }
 }
 
@@ -171,6 +174,10 @@ pub fn resolve_compat(
         session_affinity_format: o
             .session_affinity_format
             .or(detected.session_affinity_format),
+        reasoning_replay_field: o
+            .reasoning_replay_field
+            .or(detected.reasoning_replay_field)
+            .filter(|f| !f.trim().is_empty()),
     }
 }
 

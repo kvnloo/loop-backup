@@ -44,6 +44,13 @@ After the name, URL and key, `/login custom` asks which model ids support thinki
 
 Precedence for a matching model id, from highest to lowest: a `models.json` entry, a saved provider `models` entry, server-published metadata (including `supported_parameters`), then built-in defaults. Entries are pinned as complete model specifications; unspecified context and output limits use the custom-provider defaults (128,000 and 16,384 tokens). Other models remain discoverable from `/models`. `models.json` overrides also accept `thinkingFormat` (or `thinking_format`) and `supportsMetadata` (or `supports_metadata`) alongside the existing model fields; its provider URL and key environment settings take precedence when that provider id appears in both files. These overrides apply consistently during login and at startup.
 
+**Replaying reasoning.** Over Chat Completions, Loop shows the model's reasoning but does not send it back on later requests, because strict servers reject unknown message fields. Some models, such as DeepSeek, GLM and Inkling, expect their earlier reasoning back while they use tools. Set `reasoningReplayField` (or `reasoning_replay_field`) on the model, in `models.json` or in a saved provider model in `settings.json`, to the assistant-message field the server reads, usually `"reasoning_content"`; `true` means `"reasoning_content"`. Loop then adds each assistant message's reasoning to that field, in order, and skips redacted and empty reasoning. Leaving it unset keeps the old behaviour. `requiresThinkingAsText` is separate: it puts the reasoning in the visible text instead.
+
+```json
+{ "providers": [{ "id": "my-gateway", "baseUrl": "https://gateway.example/v1",
+  "models": [{ "id": "inkling-2-mini", "reasoning": true, "reasoningReplayField": "reasoning_content" }] }] }
+```
+
 A project can add `.loop/settings.json` in its root. Project values override global values; a key the project file omits keeps its global value. Arrays replace, they do not merge.
 
 Common settings in `settings.json`:
